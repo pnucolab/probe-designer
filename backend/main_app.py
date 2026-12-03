@@ -136,6 +136,61 @@ def get_organism_registry():
     return load_registry().to_json_dict()
 
 
+def _microbiome_data_dir(mb_id: str):
+    import sys as _sys
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _root not in _sys.path:
+        _sys.path.insert(0, _root)
+    from core.organism_registry import load_registry
+    found = load_registry().get_microbiome(mb_id)
+    return found[1].data_dir if found else None
+
+
+_GENOME_LIST_CACHE: dict = {}
+
+
+def _catalogue_genome_list(mb_id: str) -> list:
+    """[{id, species}] for every genome FASTA in a catalogue, species from its
+    genomes-all_metadata.tsv (GTDB lineage). Cached until the folder changes."""
+    data_dir = _microbiome_data_dir(mb_id)
+    if not data_dir:
+        return []
+    path = Path(data_dir)
+    if not path.is_absolute():
+        path = ROOT / path
+    if not path.is_dir():
+        return []
+    stamp = path.stat().st_mtime
+    cached = _GENOME_LIST_CACHE.get(mb_id)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    from core.catalogue_index import GENOME_EXTS, read_species
+    ids = sorted(p.stem for p in path.iterdir() if p.suffix in GENOME_EXTS)
+    species = read_species(str(path), ids)
+    genomes = [{'id': g, 'species': species.get(g, '')} for g in ids]
+    _GENOME_LIST_CACHE[mb_id] = (stamp, genomes)
+    return genomes
+
+
+def _catalogue_genomes(mb_ids: tuple) -> set:
+    return {g['id'] for mb in mb_ids for g in _catalogue_genome_list(mb)}
+
+
+def _microbiome_display_name(mb_id: str) -> str:
+    from core.organism_registry import load_registry
+    found = load_registry().get_microbiome(mb_id)
+    return (found[1].display_name if found else '') or mb_id
+
+
+@app.get("/api/catalogues/{mb_id}/genomes", summary="Genomes in a microbiome catalogue")
+def get_catalogue_genomes(mb_id: str):
+    """Genome ids and species of one catalogue, for the Target genome field."""
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', mb_id) or not _microbiome_data_dir(mb_id):
+        raise HTTPException(status_code=404, detail=f"Unknown catalogue '{mb_id}'")
+    return {'catalogue': mb_id, 'name': _microbiome_display_name(mb_id),
+            'genomes': _catalogue_genome_list(mb_id)}
+
+
 @app.get("/jobs/{job_id}/probe-regions", response_model=RegionsResponse)
 def get_probe_regions(job_id: str):
     """
@@ -471,7 +526,8 @@ async def create_job(
     probe_length: int = Form(36),
     max_mismatches: int = Form(2),
     max_bulges: int = Form(0),
-    kmer_length: int = Form(16),
+    kmer_length: Optional[int] = Form(None),
+    kmer_lengths: str = Form(""),
     gene_sequence: str = Form(""),
     probe_sequence: str = Form(""),
     microbiomes: str = Form(""),
@@ -479,7 +535,10 @@ async def create_job(
     align_host: str = Form("false"),
     tm_range: str = Form(""),
     gc_range: str = Form(""),
+    rna_dna_tm: str = Form("false"),
     mode: str = Form("microbe"),
+    target_genome: str = Form(""),
+    sample_strains: str = Form(""),
 ):
     
     input_type = 'gene' if gene_sequence.strip() else ('probe' if probe_sequence.strip() else 'none')
@@ -518,17 +577,38 @@ async def create_job(
             status_code=400,
             detail="Max mismatches must be a whole number of 0 or greater."
         )
-    if kmer_length < 0:
+    if kmer_length is not None and kmer_length < 14:
         raise HTTPException(
             status_code=400,
-            detail="K-mer length must be a whole number of 0 or greater."
+            detail="K-mer length must be a whole number of 14 or greater."
         )
+    # Per-reference k overrides, "ref=k,ref=k" (only references the user
+    # changed; the pipeline computes each other reference's default k).
+    kmer_lengths = (kmer_lengths or "").strip()
+    for _item in filter(None, (s.strip() for s in kmer_lengths.split(','))):
+        _ref, _sep, _val = _item.partition('=')
+        if not _sep or not _ref.strip() or not _val.strip().isdigit() or int(_val) < 14:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid k-mer length '{_item}': expected reference=k with k >= 14."
+            )
 
     if len(provided) > 1:
         raise HTTPException(
             status_code=400,
             detail=f"Multiple inputs provided: {', '.join(provided)}. Only one input type allowed per job."
         )
+
+    # Target genome (microbiome gene input): '' = infer, 'none' = not in the
+    # catalogue, otherwise a genome id that must exist in a selected catalogue.
+    target_genome = (target_genome or "").strip()
+    if target_genome and target_genome.lower() != "none":
+        mb_ids = [m.strip() for m in (microbiomes or species).split(',') if m.strip()]
+        if target_genome not in _catalogue_genomes(tuple(mb_ids)):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Target genome '{target_genome}' is not in the selected catalogue(s): {', '.join(mb_ids)}."
+            )
     
     input_type = provided[0]
     logger.info("Creating job with input_type: %s", input_type)
@@ -646,6 +726,26 @@ async def create_job(
                 detail=f"Sequence(s) shorter than probe length ({probe_length} bp): {', '.join(short_seqs)}. Remove short sequences or reduce the probe length."
             )
 
+    # Optional: strains present in the sample (JSON list of genome ids or
+    # species names), for microbiome catalogue runs only.
+    strains_list = []
+    if sample_strains.strip() and align_microbiome.lower() == 'true':
+        try:
+            parsed = json.loads(sample_strains)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="Sample strains must be a JSON list.") from e
+        if not isinstance(parsed, list):
+            raise HTTPException(status_code=400, detail="Sample strains must be a JSON list.")
+        for item in parsed:
+            item = str(item).strip()
+            if item and item not in strains_list:
+                strains_list.append(item)
+        if len(strains_list) > SAMPLE_STRAINS_MAX:
+            raise HTTPException(status_code=400,
+                                detail=f"At most {SAMPLE_STRAINS_MAX} sample strains per job.")
+        if any(len(x) > 200 for x in strains_list):
+            raise HTTPException(status_code=400, detail="A sample strain entry is longer than 200 characters.")
+
     job_id = str(uuid.uuid4())
     safe_filename = Path(filename).name
     dest_name = f"{job_id}_{safe_filename}"
@@ -666,6 +766,7 @@ async def create_job(
         'max_mismatches': max_mismatches,
         'max_bulges': max_bulges,
         'kmer_length': kmer_length,
+        'kmer_lengths': kmer_lengths,
         'job_id': job_id,
         'input_type': input_type,
         'input_file': dest_name,
@@ -674,8 +775,11 @@ async def create_job(
         'align_host': align_host.lower() == 'true',
         'tm_range': tm_range,
         'gc_range': gc_range,
+        'rna_dna_tm': rna_dna_tm.lower() == 'true',
         'host_internal_mode': host_internal_mode,
         'microbe_mode': (mode or "").lower() == "microbe",
+        'target_genome': target_genome if input_type == 'gene_sequence' else "",
+        'sample_strains': strains_list,
     }
     
     submitted_at = datetime.utcnow().isoformat() + "Z"
@@ -767,6 +871,13 @@ def get_job(job_id: str, response: Response):
             except (OSError, ValueError):
                 job_meta = {}
 
+        # A failure recorded by the worker wins: job_meta.json survives the
+        # Redis result expiring (which would otherwise leave the job PENDING),
+        # and older workers returned {'status': 'failed'} as a Celery SUCCESS.
+        if state != 'FAILURE' and (job_meta.get("status") == "failed"
+                                   or (isinstance(info, dict) and info.get("status") == "failed")):
+            state = 'FAILURE'
+
         if state in ['SUCCESS', 'FAILURE']:
             job_dir = ROOT / "output" / "alignments" / job_id
             log_file = job_dir / "pipeline_log.txt"
@@ -837,12 +948,17 @@ def parse_pipeline_stats(log_path):
         "gc_rejected": None,
         "tm_rejected": None,
         "homopolymer_rejected": None,
+        "max_mismatches": None,
         "max_bulges": 0
     }
 
     try:
         with open(log_path, 'r', encoding='utf-8') as f:
             content = f.read()
+
+        match = re.search(r'Max mismatches[^:\n]*:\s*(\d+)', content)
+        if match:
+            stats["max_mismatches"] = int(match.group(1))
 
         match = re.search(r'Max bulges:\s*(\d+)', content)
         if match:
@@ -944,7 +1060,8 @@ def list_job_files(job_id: str):
     try:
         for p in job_dir.iterdir():
             if p.is_file():
-                if p.name.lower() in ["transcripts.fa", "pipeline_log.txt", "job_result.json"]:
+                if p.name.lower() in ["transcripts.fa", "pipeline_log.txt", "job_result.json",
+                                      "sample_check.json.tmp"]:
                     continue
                 files.append({
                     "filename": p.name,
@@ -1004,13 +1121,14 @@ def get_job_alignments(
     
     src_gene, src_transcripts = _load_job_source(job_dir)
     genome_self_match = _load_job_genome_self_match(job_dir)
+    exclude = _unlisted_filter(job_dir)
 
     if probe_id is not None:
         try:
             alignments = parse_sam_file(
                 str(sam_file), probe_id_filter=probe_id,
                 source_gene=src_gene, source_transcripts=src_transcripts,
-                genome_self_match=genome_self_match,
+                genome_self_match=genome_self_match, exclude=exclude,
             )
             return {
                 "job_id": job_id,
@@ -1032,11 +1150,11 @@ def get_job_alignments(
         alignments = parse_sam_file(
             str(sam_file), offset=offset, limit=page_size, mismatch_filter=mismatch,
             source_gene=src_gene, source_transcripts=src_transcripts,
-            genome_self_match=genome_self_match,
+            genome_self_match=genome_self_match, exclude=exclude,
         )
         total_count = count_sam_alignments(
             str(sam_file), source_gene=src_gene, source_transcripts=src_transcripts,
-            genome_self_match=genome_self_match,
+            genome_self_match=genome_self_match, exclude=exclude,
         )
         total_pages = (total_count + page_size - 1) // page_size if total_count > 0 else 0
         return {
@@ -1129,6 +1247,46 @@ def _load_probe_risk_levels(job_dir):
     return labels
 
 
+def _load_listed_status(job_dir):
+    """For a job with listed strains (sample_check.json), a function
+    (probe_id, reference) -> 'listed' | 'host' | 'self' | 'not listed' | ''
+    giving the listed-strain status of an off-target alignment. None without
+    a list."""
+    try:
+        with open(job_dir / "sample_check.json", encoding="utf-8") as f:
+            check = json.load(f) or {}
+    except (OSError, ValueError):
+        return None
+    if check.get("status") != "done":
+        return None
+    refs = {p: {k: set(v) for k, v in kinds.items()}
+            for p, kinds in (check.get("alignment_refs") or {}).items()}
+    rescued = {r["probe_id"]: set(r.get("self_refs") or []) for r in check.get("rescued") or []}
+
+    def status(probe_id, ref):
+        kinds = refs.get(probe_id)
+        if kinds is not None:
+            for kind in ("listed", "host", "self"):
+                if ref in kinds.get(kind, ()):
+                    return kind
+            return "not listed"
+        if probe_id in rescued:  # checks made before alignment_refs existed
+            return "self" if ref in rescued[probe_id] else "not listed"
+        return ""
+    return status
+
+
+def _unlisted_filter(job_dir):
+    """Job with listed strains: exclude(qname, rname) -> True for an alignment
+    to a genome outside the list. Those genomes are not part of the user's
+    off-target background, so such hits are not shown as off-target. None for
+    jobs without a list."""
+    status = _load_listed_status(job_dir)
+    if status is None:
+        return None
+    return lambda qname, rname: status(qname, rname) == "not listed"
+
+
 @app.get("/jobs/{job_id}/alignments/download")
 def download_job_alignments_tsv(job_id: str, mismatch: Optional[int] = Query(None, ge=0),
                                 risk_report: bool = Query(False)):
@@ -1137,7 +1295,8 @@ def download_job_alignments_tsv(job_id: str, mismatch: Optional[int] = Query(Non
     alignments' button so the browser doesn't have to hold the full set in memory.
 
     When risk_report=true, restrict rows to medium-risk (mismatch) and high-risk
-    probes (k-mer / safe / no-alignment probes excluded).
+    probes (k-mer / safe / no-alignment probes excluded). For a job with
+    listed strains, alignments to genomes outside the list are left out.
     """
     try:
         uuid.UUID(job_id)
@@ -1163,6 +1322,7 @@ def download_job_alignments_tsv(job_id: str, mismatch: Optional[int] = Query(Non
     src_gene, src_transcripts = _load_job_source(job_dir)
     genome_self_match = _load_job_genome_self_match(job_dir)
     risk_map = _load_probe_risk_levels(job_dir) if risk_report else None
+    exclude = _unlisted_filter(job_dir)
 
     def row_iter():
         yield '\t'.join(headers) + '\n'
@@ -1170,7 +1330,7 @@ def download_job_alignments_tsv(job_id: str, mismatch: Optional[int] = Query(Non
             alignments = parse_sam_file(
                 str(sam_file), mismatch_filter=mismatch,
                 source_gene=src_gene, source_transcripts=src_transcripts,
-                genome_self_match=genome_self_match,
+                genome_self_match=genome_self_match, exclude=exclude,
             )
         except Exception:
             logger.exception("Failed to parse alignments for download (job %s)", job_id)
@@ -1257,6 +1417,8 @@ def get_offtarget_summary(job_id: str, top_n: int = Query(OFFTARGET_TOP_N_DEFAUL
     source_transcripts = set(source_transcripts_list)
     source_transcripts_versionless = {t.split('.', 1)[0] for t in source_transcripts}
     genome_self_match = _load_job_genome_self_match(job_dir)
+    # Listed strains: hits to genomes outside the list are not off-target.
+    exclude = _unlisted_filter(job_dir)
 
     sp_pattern = re.compile(r'\tSP:Z:([^\t\n]+)')
     counts: Dict[str, int] = {}
@@ -1316,6 +1478,8 @@ def get_offtarget_summary(job_id: str, top_n: int = Query(OFFTARGET_TOP_N_DEFAUL
                 if is_self:
                     excluded_self += 1
                     continue
+                if exclude is not None and exclude(qname, rname):
+                    continue
                 strand = '-' if (flag & 0x10) else '+'
                 dedup_key = (qname, rname, pos, strand)
                 if dedup_key in seen_keys:
@@ -1338,6 +1502,31 @@ def get_offtarget_summary(job_id: str, top_n: int = Query(OFFTARGET_TOP_N_DEFAUL
         "excluded_unknown": excluded_unknown,
         "groups": [{"label": label, "count": count} for label, count in top],
     }
+
+
+class StrainResolveRequest(BaseModel):
+    """Strains listed on the form: genome ids or species names."""
+    microbiomes: List[str]
+    strains: List[str]
+
+
+SAMPLE_STRAINS_MAX = 2000
+
+
+@app.post("/api/strains/resolve", summary="Match listed strains to catalogue genomes")
+def resolve_strains(body: StrainResolveRequest):
+    """Match the strains a user lists for their sample to genomes of the
+    selected catalogues, before the job is submitted. Each entry comes back
+    'matched', 'ambiguous' (choose one of the options) or 'unmatched' (with
+    suggestions: renamed species, similar spelling, same genus). The pipeline
+    applies the same rules (core/strain_names.py)."""
+    if len(body.strains) > SAMPLE_STRAINS_MAX:
+        raise HTTPException(status_code=400, detail=f"At most {SAMPLE_STRAINS_MAX} strains.")
+    mb_ids = [m for m in body.microbiomes if re.fullmatch(r'[A-Za-z0-9_.-]+', m or '')]
+    from core.strain_names import StrainMatcher
+    genomes = [{**g, "catalogue": _microbiome_display_name(mb)}
+               for mb in mb_ids for g in _catalogue_genome_list(mb)]
+    return {"entries": StrainMatcher(genomes).match_all(s[:200] for s in body.strains)}
 
 
 @app.get("/jobs/{job_id}/download/{filename}")
@@ -1375,7 +1564,13 @@ def download_job_file(job_id: str, filename: str):
         "reference.fasta",
         "reference.fasta.fai",
         "probes.gff3",
-        "kmer_matches_report.txt"
+        "kmer_matches_report.txt",
+        "kmer_screen.json",
+        "source_info.json",
+        "probe_screen.json",
+        "sample_check.json",
+        "safe_probes_whole_catalogue.fa",
+        "safe_probes_whole_catalogue_scores.txt",
     ]
     allowed_normalized = {f.lower().strip() for f in allowed_files}
     if filename.lower() not in allowed_normalized:

@@ -986,19 +986,21 @@ def _write_hits_gapped(out, h_q, h_pos, h_edits, h_nsub, h_nind,
 
 
 def _gpu_scan(cp, probes, groups, sam_out, e, B, seed_len, max_len, idx,
-              qstrings, kmer_length, keys_info, device, workers, batch_mb,
+              qstrings, group_k, keys_by_k, device, workers, batch_mb,
               capacity, per_probe_cap):
-    """Scan each group's files once: align (write SAM) and, if kmer_length is
+    """Scan each group's files once: align (write SAM) and, if `group_k` is
     set, canonical-count the probe k-mers per group in the same pass.
 
-    Returns {group_label: {kmer: count}} (empty when not counting), or None on
+    `group_k` maps each group label to its k; `keys_by_k` maps each k to the
+    canonical key info for the probe k-mers of that length. Returns
+    {group_label: {kmer: count}} (empty when not counting), or None on
     hit-buffer overflow."""
     q_probe = idx['q_probe']
     q_strand = idx['q_strand']
     batch_bytes = max(1 << 20, batch_mb * 1024 * 1024)
     threads = 256
     n_seeds = int(idx['sorted_seeds'].size)
-    do_count = kmer_length is not None
+    do_count = group_k is not None
     gapped = B > 0
     group_counts = {}
 
@@ -1015,8 +1017,7 @@ def _gpu_scan(cp, probes, groups, sam_out, e, B, seed_len, max_len, idx,
         kernel = (_get_gapped_kernel(cp, max_len, B) if gapped
                   else _get_kernel(cp, e))
         if do_count:
-            sorted_keys, canon_to_orig, key_index = keys_info
-            keys_d = cp.asarray(sorted_keys)
+            keys_d_by_k = {k: cp.asarray(info[0]) for k, info in keys_by_k.items()}
             ckernel = gpu_kmer.count_kernel(cp)
 
         def _ref_source(files):
@@ -1031,8 +1032,13 @@ def _gpu_scan(cp, probes, groups, sam_out, e, B, seed_len, max_len, idx,
         with open(sam_out, 'w', encoding='utf-8') as out:
             out.write('@HD\tVN:1.4\tSO:unsorted\n')
             for label, files in groups:
-                counts_d = (cp.zeros(sorted_keys.shape[0], dtype=cp.uint64)
-                            if do_count else None)
+                if do_count:
+                    kmer_length = group_k[label]
+                    _sorted_keys, canon_to_orig, key_index = keys_by_k[kmer_length]
+                    keys_d = keys_d_by_k[kmer_length]
+                    counts_d = cp.zeros(keys_d.shape[0], dtype=cp.uint64)
+                else:
+                    counts_d = None
                 for ref_d, n_ref, names, starts, lens in _ref_source(list(files)):
                     if n_ref >= seed_len:
                         batch_fn = _align_batch_gapped if gapped else _align_batch
@@ -1118,12 +1124,13 @@ def gpu_align_and_count(probes_file, groups, sam_out, max_mismatches,
                         kmer_length, max_bulges=0, device=0, workers=None,
                         batch_mb=256, capacity=8_000_000, per_probe_cap=None):
     """Fused single scan: align probes (write SAM) AND canonical-count every
-    candidate probe's `kmer_length`-mers per group, in one pass over the
-    reference.
+    candidate probe's k-mers per group, in one pass over the reference.
 
-    `groups` is a list of (label, files). Returns (True, {label: {kmer: count}})
-    on success, or (False, None) if the parameters are unsupported (the caller
-    treats that as a hard error since razers3 is gone).
+    `groups` is a list of (label, files). `kmer_length` is either one k for
+    every group or a {label: k} mapping, so each reference can be screened at
+    its own k. Returns (True, {label: {kmer: count}}) on success, or
+    (False, None) if the parameters are unsupported (the caller treats that as
+    a hard error since razers3 is gone).
     """
     from Bio import SeqIO
     cp = gpu_kmer._cupy()
@@ -1138,21 +1145,29 @@ def gpu_align_and_count(probes_file, groups, sam_out, max_mismatches,
     if prep is None:
         return False, None
     e, B, seed_len, max_len, idx, qstrings = prep
-    if kmer_length > gpu_kmer.MAX_GPU_K:
+    groups = list(groups)
+    if isinstance(kmer_length, dict):
+        group_k = {label: int(kmer_length[label]) for label, _ in groups}
+    else:
+        group_k = {label: int(kmer_length) for label, _ in groups}
+    if any(k > gpu_kmer.MAX_GPU_K for k in group_k.values()):
         return False, None
     if workers is None:
         workers = os.cpu_count() or 1
 
-    unique_kmers = set()
-    for _pid, seq in probes:
-        for i in range(len(seq) - kmer_length + 1):
-            unique_kmers.add(seq[i:i + kmer_length])
-    keys_info = gpu_kmer.build_canonical_keys(unique_kmers, kmer_length)
-    if keys_info[0].size == 0:
-        return False, None
+    keys_by_k = {}
+    for k in set(group_k.values()):
+        unique_kmers = set()
+        for _pid, seq in probes:
+            for i in range(len(seq) - k + 1):
+                unique_kmers.add(seq[i:i + k])
+        keys_info = gpu_kmer.build_canonical_keys(unique_kmers, k)
+        if keys_info[0].size == 0:
+            return False, None
+        keys_by_k[k] = keys_info
 
-    res = _gpu_scan(cp, probes, list(groups), sam_out, e, B, seed_len, max_len,
-                    idx, qstrings, kmer_length, keys_info, device, workers,
+    res = _gpu_scan(cp, probes, groups, sam_out, e, B, seed_len, max_len,
+                    idx, qstrings, group_k, keys_by_k, device, workers,
                     batch_mb, capacity, per_probe_cap)
     if res is None:
         try:

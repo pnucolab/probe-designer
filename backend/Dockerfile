@@ -44,6 +44,7 @@ COPY backend/ ./backend/
 COPY config/ ./config/
 COPY probe_designer.py ./
 COPY build_kmer_dbs.py ./
+COPY build_kmer_occupancy.py ./
 
 # NOTE: `COPY bin/ ./bin/` was removed. The pipeline is GPU-only and no longer
 # shells out to RazerS3, and gffread is installed from apt above, so nothing in

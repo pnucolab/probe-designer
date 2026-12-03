@@ -26,6 +26,23 @@ _LOCK = threading.Lock()
 _CACHE: Optional["Registry"] = None
 
 
+def _occupancy_json(directory: Optional[str]) -> dict:
+    """{"kmer_occupancy": {str(k): occupancy}, "kmer_occupancy_status": ...}
+    for a reference directory. The table is empty when it is missing or out
+    of date (status 'missing' / 'stale'; see kmer_occupancy.load_checked)."""
+    if not directory:
+        return {"kmer_occupancy": {}, "kmer_occupancy_status": "missing"}
+    try:
+        from core.kmer_occupancy import load_checked
+    except ImportError:
+        from kmer_occupancy import load_checked
+    if not os.path.isabs(directory):
+        directory = os.path.join(os.path.dirname(os.path.dirname(_CONFIG_PATH)), directory)
+    table, _record, status = load_checked(directory)
+    return {"kmer_occupancy": {str(k): v for k, v in sorted(table.items())},
+            "kmer_occupancy_status": status}
+
+
 @dataclass(frozen=True)
 class Microbiome:
     id: str
@@ -116,7 +133,12 @@ class Registry:
         return self.hosts[0]
 
     def to_json_dict(self) -> dict:
-        """Shape suitable for serving to the frontend via JSON."""
+        """Shape suitable for serving to the frontend via JSON.
+
+        Each host (with a transcriptome) and each microbiome carries its
+        `kmer_occupancy` table ({k: occupancy}, empty if missing or out of
+        date) and `kmer_occupancy_status` ('ok', 'missing' or 'stale') so the
+        frontend can pre-fill a default k for the chosen probe length."""
         return {
             "hosts": [
                 {
@@ -127,11 +149,13 @@ class Registry:
                     "has_genome": h.has_genome,
                     "reference_url": h.reference_url,
                     "transcript_id_prefixes": list(h.transcript_id_prefixes),
+                    **_occupancy_json(h.transcript_chunks_dir if h.has_genome else None),
                     "microbiomes": [
                         {
                             "id": m.id,
                             "display_name": m.display_name,
                             "source_url": m.source_url,
+                            **_occupancy_json(m.data_dir),
                         }
                         for m in h.microbiomes
                     ],

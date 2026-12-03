@@ -52,6 +52,10 @@ hosts:
         display_name: Human Vaginal Microbiome
         data_dir: data/human-vaginal-microbiome
         source_url: https://www.ebi.ac.uk/metagenomics/genome-catalogues/human-vaginal-v1-0
+      # Test only: SEER1 root community genomes.
+      - id: seer_data
+        display_name: Custom SEER Community (for test only)
+        data_dir: data/custom_seer1
       # Custom catalog: when the species present in your samples are known
       # (16S/shotgun profiling, or a defined community), put one FASTA per
       # reference genome in `data_dir` and uncomment an entry like this. The
@@ -60,7 +64,7 @@ hosts:
       # known community".
       # - id: human-other-microbiome
       #   display_name: Human Other Microbiome
-      #   data_dir: data/custom
+      #   data_dir: data/custom2
 
   - id: mouse
     display_name: Mouse

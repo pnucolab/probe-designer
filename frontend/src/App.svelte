@@ -14,29 +14,70 @@
   let currentJob = null;
   let designMode = 'microbe';
 
+  // Path-based routes (Caddy's try_files serves index.html for every path):
+  //   /                 home
+  //   /microbial        upload form, microbe mode
+  //   /within-organism  upload form, host mode
+  //   /about            about
+  //   /results/<id>     job results
+  const MODE_TO_PATH = { microbe: '/microbial', host: '/within-organism' };
+  const PATH_TO_MODE = { '/microbial': 'microbe', '/within-organism': 'host' };
+
+  function pathFor(view) {
+    if (view === 'upload') return MODE_TO_PATH[designMode];
+    if (view === 'about') return '/about';
+    if (view === 'results' && currentJob && currentJob.job_id) {
+      return `/results/${encodeURIComponent(currentJob.job_id)}`;
+    }
+    return '/';
+  }
+
+  // Set currentView/designMode/currentJob from the current URL.
+  function applyLocation() {
+    const path = window.location.pathname.replace(/\/+$/, '') || '/';
+    const resultsMatch = path.match(/^\/results\/([^/]+)$/);
+
+    if (resultsMatch) {
+      currentJob = { job_id: decodeURIComponent(resultsMatch[1]) };
+      currentView = 'results';
+    } else if (path in PATH_TO_MODE) {
+      designMode = PATH_TO_MODE[path];
+      currentView = 'upload';
+    } else if (path === '/about') {
+      currentView = 'about';
+    } else {
+      currentView = 'home';
+    }
+  }
+
+  // Old query-string URLs (?job_id=, ?view=upload&mode=, ?view=about) are
+  // rewritten to the new paths so links that were already shared keep working.
+  function legacyPath() {
+    const params = new URLSearchParams(window.location.search);
+    const jid = params.get('job_id');
+    const view = params.get('view');
+    const mode = params.get('mode');
+    if (jid) return `/results/${encodeURIComponent(jid)}`;
+    if (view === 'about') return '/about';
+    if (view === 'upload') {
+      return MODE_TO_PATH[mode === 'host' ? 'host' : 'microbe'];
+    }
+    return null;
+  }
+
   onMount(() => {
     try {
-      const params = new URLSearchParams(window.location.search);
-      const jid = params.get('job_id');
-      const view = params.get('view');
-      const mode = params.get('mode');
-      if (mode === 'host' || mode === 'microbe') {
-        designMode = mode;
-      }
-
-      if (jid) {
-        currentJob = { job_id: jid };
-        currentView = 'results';
-      } else if (view === 'about') {
-        currentView = 'about';
-      } else if (view === 'upload') {
-        currentView = 'upload';
-      } else {
-        currentView = 'home';
-      }
+      const legacy = legacyPath();
+      if (legacy) window.history.replaceState({}, '', legacy);
+      applyLocation();
     } catch (e) {
       currentView = 'home';
     }
+
+    // Keep the browser back/forward buttons in sync with the view.
+    const onPop = () => applyLocation();
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
   });
 
   function handleSubmitted(e) {
@@ -44,7 +85,7 @@
     if (jobData && jobData.job_id) {
       currentJob = jobData;
       currentView = 'results';
-      window.history.pushState({}, '', `/?job_id=${encodeURIComponent(jobData.job_id)}`);
+      window.history.pushState({}, '', pathFor('results'));
     }
   }
 
@@ -54,15 +95,9 @@
     if (mode === 'host' || mode === 'microbe') {
       designMode = mode;
     }
-
-    if (view === 'home') {
-      window.history.pushState({}, '', '/');
-    } else if (view === 'upload') {
-      window.history.pushState({}, '', `/?view=upload&mode=${designMode}`);
-    } else if (view === 'results' && currentJob && currentJob.job_id) {
-      window.history.pushState({}, '', `/?job_id=${encodeURIComponent(currentJob.job_id)}`);
-    } else if (view === 'about') {
-      window.history.pushState({}, '', '/?view=about');
+    const target = pathFor(view);
+    if (target !== window.location.pathname) {
+      window.history.pushState({}, '', target);
     }
   }
 
@@ -71,11 +106,6 @@
       designMode = mode;
     }
     handleNavigate({ detail: { view: 'upload' } });
-    // Reflect the mode in the URL so reloads keep the same form.
-    const params = new URLSearchParams(window.location.search);
-    params.set('view', 'upload');
-    params.set('mode', designMode);
-    window.history.replaceState({}, '', `/?${params.toString()}`);
   }
 </script>
 

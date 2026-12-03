@@ -17,6 +17,7 @@ Notes:
 """
 
 import argparse
+import json
 import os
 import subprocess
 import time
@@ -34,7 +35,10 @@ from Bio.Seq import Seq
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'core'))
 from probe_metrics_report import write_probe_metrics_report
 from probe_metrics import ProbeMetricsCalculator
-from probe_classifier import classify_probes_from_sam, infer_source_transcripts, resolve_source_from_header
+from probe_classifier import (classify_probes_from_sam, infer_source_transcripts,
+                              resolve_source_from_header, assess_inferred_source,
+                              check_target_absent, exact_matches_by_genome)
+from catalogue_index import CatalogueIndex
 from host_internal_filter import filter_probes_by_self_alignment
 from backend.sam_parser import compute_alignment_diffs
 import genome_stage
@@ -407,6 +411,50 @@ def _selected_microbiome_ids(args):
     return [args.species]
 
 
+_CATALOGUE_INDEX = {}
+
+
+def _catalogue_index(args, registry):
+    """CatalogueIndex (genome files, contig -> genome, species) of the selected
+    catalogues; built once per run."""
+    ids = tuple(_selected_microbiome_ids(args))
+    if ids not in _CATALOGUE_INDEX:
+        cats = []
+        for mb_id in ids:
+            found = registry.get_microbiome(mb_id)
+            if found:
+                cats.append((mb_id, found[1].display_name or mb_id, found[1].data_dir))
+        index = CatalogueIndex(cats)
+        for genome, skipped in index.duplicates:
+            print(f"Warning: genome {genome} is in more than one selected catalogue; "
+                  f"using the copy in {index.catalogue[genome]}, not {skipped}")
+        _CATALOGUE_INDEX[ids] = index
+    return _CATALOGUE_INDEX[ids]
+
+
+def _resolve_target_genome(args, registry, scenario):
+    """Check --target-genome before the run starts.
+
+    Returns None (not set or not applicable: infer as before), 'none' (target
+    not in the catalogue) or (genome_id, fasta_path). Returns False on an
+    invalid genome id, which stops the run."""
+    value = (args.target_genome or '').strip()
+    if not value:
+        return None
+    if scenario != 'gene_sequence' or not args.align_microbiome:
+        print(f"Note: --target-genome {value} ignored (it applies to gene input screened "
+              f"against a microbiome catalogue)")
+        return None
+    if value.lower() == 'none':
+        return 'none'
+    genomes = _catalogue_index(args, registry).files
+    if value not in genomes:
+        print(f"Error: target genome '{value}' is not in the selected catalogue(s) "
+              f"({', '.join(_selected_microbiome_ids(args))}).")
+        return False
+    return value, genomes[value]
+
+
 def annotate_microbiome_sam(sam_file, microbiome_ids, _, align_host=False):
     """Add species annotations to SAM file for microbiome data."""
     metadata_files = [os.path.join('data', mb_id, 'genomes-all_metadata.tsv') for mb_id in microbiome_ids]
@@ -664,173 +712,361 @@ def find_source_genome_sequences(chrom_files, source_transcripts):
     return source_seqs
 
 
-def check_14mer_safety(probes_file, species, output_base, args, source_transcripts=None,
-                       genome_self_match=False, precomputed_group_counts=None):
-    """Check if k-mers from on-target probes have off-target genome matches.
+def _kmer_screen_groups(species, args, registry):
+    """[(reference_id, files, is_host_in_microbe_run)] screened by the k-mer check.
 
-    When `precomputed_group_counts` ({group_label: {kmer: count}}) is provided
-    — computed during the fused GPU alignment scan — the genome database is not
-    scanned again; per-group counts are looked up instead.
-    """
-    k = args.kmer_length
-    print(f"\nChecking {k}-mer safety for on-target probes...")
-    probes = list(SeqIO.parse(probes_file, "fasta"))
-    if not probes:
-        return probes_file
-
-    probe_to_kmers = {}
-    unique_kmers = set()
-    for record in probes:
-        kmers = generate_14mers(str(record.seq), k)
-        probe_to_kmers[record.id] = kmers
-        unique_kmers.update(kmers)
-
-    total_mers = sum(len(v) for v in probe_to_kmers.values())
-    print(f"Generated {len(unique_kmers)} unique k-mers from {len(probes)} probes")
-    print(f"  Total k-mers: {total_mers}, Unique: {len(unique_kmers)}, Duplicates removed: {total_mers - len(unique_kmers)} ({(total_mers-len(unique_kmers))/total_mers*100:.1f}%)")
-
-    from organism_registry import load_registry as _load_reg_kmer
-    _reg = _load_reg_kmer()
-
-    chrom_files = []
-    db_groups = [] 
-
-    if _reg.is_microbiome_species(species):
-        host_obj, _ = _reg.get_microbiome(species)
+    Microbiome runs screen each selected catalogue and, when --align-host is
+    also set, the host transcriptome (no self-exclusion there: microbe mode
+    treats every host hit as off-target). Host runs screen the host only."""
+    groups = []
+    if registry.is_microbiome_species(species):
+        host_obj, _ = registry.get_microbiome(species)
         if args.align_microbiome:
             for mb_id in _selected_microbiome_ids(args):
-                _, mb_obj = _reg.get_microbiome(mb_id)
+                _, mb_obj = registry.get_microbiome(mb_id)
                 if mb_obj and os.path.exists(mb_obj.data_dir):
                     files = [os.path.join(mb_obj.data_dir, f) for f in os.listdir(mb_obj.data_dir)
                              if f.endswith('.fa') or f.endswith('.fna')]
                     if files:
-                        db_groups.append((mb_id, files))
-                        chrom_files.extend(files)
-        elif args.align_host:
+                        groups.append((mb_id, files, False))
+        if args.align_host and host_obj and host_obj.transcript_chunks_dir:
             host_dir = host_obj.transcript_chunks_dir
             if os.path.exists(host_dir):
                 files = [os.path.join(host_dir, f) for f in os.listdir(host_dir) if f.endswith('.fa')]
                 if files:
-                    db_groups.append((host_obj.id, files))
-                    chrom_files.extend(files)
+                    groups.append((host_obj.id, files, args.align_microbiome))
     else:
-        host_obj = _reg.get_host(species)
+        host_obj = registry.get_host(species)
         chrom_dir = host_obj.transcript_chunks_dir if host_obj else None
         if chrom_dir and os.path.exists(chrom_dir):
             files = [os.path.join(chrom_dir, f) for f in os.listdir(chrom_dir) if f.endswith('.fa')]
             if files:
-                db_groups.append((species, files))
-                chrom_files.extend(files)
+                groups.append((species, files, False))
+    return groups
 
+
+def _reference_dir(registry, ref_id):
+    """Directory holding a reference's FASTA files (and kmer_occupancy.json)."""
+    host = registry.get_host(ref_id)
+    if host is not None:
+        return host.transcript_chunks_dir
+    found = registry.get_microbiome(ref_id)
+    if found:
+        return found[1].data_dir
+    return None
+
+
+def _reference_name(registry, ref_id):
+    """Human-readable reference name for reports (falls back to the id)."""
+    host = registry.get_host(ref_id)
+    if host is not None:
+        return f"{host.display_name} Transcriptome"
+    found = registry.get_microbiome(ref_id)
+    if found:
+        return found[1].display_name
+    return ref_id
+
+
+def _parse_kmer_lengths(text):
+    """'human=18,gut-microbe=21' -> {'human': 18, 'gut-microbe': 21}."""
+    result = {}
+    for item in (text or '').split(','):
+        item = item.strip()
+        if not item:
+            continue
+        ref_id, sep, value = item.partition('=')
+        if not sep or not value.strip().isdigit():
+            raise ValueError(f"bad --kmer-lengths entry '{item}' (expected id=k)")
+        result[ref_id.strip()] = int(value)
+    return result
+
+
+def _format_rate(rate):
+    return "n/a" if rate is None else f"{rate:.1%}"
+
+
+def resolve_kmer_lengths(args, registry, output_base):
+    """Pick the k for each screened reference and record its pass rate.
+
+    Precedence per reference: --kmer-lengths entry, then --kmer-length, then
+    the default from its occupancy table for the longest probe, then a
+    fallback (k = 18 for host transcriptomes, 21 for microbial catalogues,
+    capped at the shortest probe) with a warning if the reference has no
+    usable table. A table whose fingerprint no longer matches the reference's
+    files is out of date and treated as missing. Sets args.kmer_k ({ref: k})
+    and args.kmer_screen_info, writes kmer_screen.json, and returns False
+    (after printing why) if a k is invalid for these probes."""
+    from kmer_occupancy import (STATUS_STALE, TARGET_PASS_RATE, default_k, fallback_k,
+                                load_checked, pass_rate)
+
+    min_len = int(args.probe_length)
+    max_len = int(getattr(args, 'probe_length_max', None) or args.probe_length)
+    try:
+        explicit = _parse_kmer_lengths(args.kmer_lengths)
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        return False
+
+    refs = [label for label, _f, _h in _kmer_screen_groups(args.species, args, registry)]
+    unknown = set(explicit) - set(refs)
+    if unknown:
+        print(f"Warning: --kmer-lengths names reference(s) not screened in this run: "
+              f"{', '.join(sorted(unknown))}")
+
+    print(f"\nK-mer screen settings (target: random-probe pass rate >= {TARGET_PASS_RATE:.0%}; "
+          f"probe length {min_len}" + (f"-{max_len}" if max_len != min_len else "") + " bp)")
+    kmer_k, info = {}, {}
+    for ref in refs:
+        directory = _reference_dir(registry, ref)
+        table, record, status = load_checked(directory) if directory else ({}, None, None)
+        record = record or {}
+        user_set = ref in explicit or args.kmer_length is not None
+        if status == STATUS_STALE:
+            record = {}
+            if user_set:
+                # The fallback path below warns for itself; here k is the user's.
+                print(f"  Warning: occupancy table out of date for {ref} (its files changed "
+                      f"since the table was built); pass rate unknown. Rebuild with "
+                      f"build_kmer_occupancy.py --refs {ref}")
+        if ref in explicit:
+            k, source = explicit[ref], "set by user"
+        elif args.kmer_length is not None:
+            k, source = args.kmer_length, "set by user"
+        else:
+            k = None
+            if table:
+                k, _rate, met = default_k(table, max_len)
+                source = f"default for L={max_len}"
+                if k is not None and not met:
+                    source += f" (no k reaches {TARGET_PASS_RATE:.0%}; best available)"
+                why = "no tabulated k fits this probe length"
+            elif status == STATUS_STALE:
+                why = "occupancy table out of date"
+            else:
+                why = "no kmer_occupancy.json for this reference"
+            if k is None:
+                is_host = registry.get_host(ref) is not None
+                fb = fallback_k(is_host)
+                kind = "host transcriptome" if is_host else "microbial catalogue"
+                source = f"fallback k={fb} for a {kind} ({why})"
+                k = fb
+                if status == STATUS_STALE:
+                    print(f"  Warning: occupancy table out of date for {ref} (its files changed "
+                          f"since the table was built); using fallback k={fb} ({kind}). Its pass "
+                          f"rate is unknown. Rebuild with build_kmer_occupancy.py --refs {ref}")
+                else:
+                    print(f"  Warning: {ref}: {why}; using fallback k={fb} ({kind}). Its pass rate "
+                          f"is unknown. Build the table with build_kmer_occupancy.py --refs {ref}")
+            if k > min_len:
+                print(f"  Warning: {ref} k={k} exceeds the shortest probe ({min_len} bp); "
+                      f"using k={min_len}")
+                source += f", capped at shortest probe ({min_len} bp)"
+                k = min_len
+
+        if k < 14:
+            print(f"Error: K-mer length {k} for {ref} is too small. Minimum k-mer length is 14.")
+            return False
+        if k > min_len:
+            print(f"Error: K-mer length ({k}) for {ref} exceeds the shortest probe ({min_len} bp). "
+                  f"Lower it to at most {min_len} bp and try again.")
+            return False
+
+        occ = table.get(k)
+        rate_min = pass_rate(table, k, min_len)
+        rate_max = pass_rate(table, k, max_len)
+        if not table:
+            rate_text = ("unknown (occupancy table out of date)" if status == STATUS_STALE
+                         else "unknown (no occupancy table)")
+        elif occ is None:
+            rate_text = "unknown (k not in occupancy table)"
+        elif min_len == max_len:
+            rate_text = f"{_format_rate(rate_min)} at L={min_len}"
+        else:
+            rate_text = (f"{_format_rate(rate_max)} at L={max_len} to "
+                         f"{_format_rate(rate_min)} at L={min_len}")
+        kmer_k[ref] = k
+        info[ref] = {
+            'name': _reference_name(registry, ref),
+            'k': k,
+            'source': source,
+            'occupancy': occ,
+            'pass_rate_min_length': rate_min,
+            'pass_rate_max_length': rate_max,
+            'pass_rate_text': rate_text,
+            'probe_length_min': min_len,
+            'probe_length_max': max_len,
+            'occupancy_built_at': record.get('built_at'),
+        }
+        occ_text = f"occupancy {occ:.4g}" if occ is not None else "occupancy not tabulated"
+        print(f"  {ref}: k={k} [{source}]; {occ_text}; random-probe pass rate {rate_text}")
+
+    args.kmer_k = kmer_k
+    args.kmer_screen_info = info
+    with open(os.path.join(output_base, 'kmer_screen.json'), 'w', encoding='utf-8') as fh:
+        json.dump({'target_pass_rate': TARGET_PASS_RATE, 'references': info}, fh, indent=2)
+    return True
+
+
+def check_14mer_safety(probes_file, species, output_base, args, source_transcripts=None,
+                       genome_self_match=False, precomputed_group_counts=None,
+                       source_genome_file=None):
+    """Check if k-mers from on-target probes have off-target genome matches.
+
+    Each reference is screened at its own k (`args.kmer_k`, {reference_id: k},
+    set by resolve_kmer_lengths). A probe is unsafe if any of its k-mers occurs
+    off-target in any reference. When `precomputed_group_counts`
+    ({reference_id: {kmer: count}}) is provided — computed during the fused GPU
+    alignment scan — the genome files are not scanned again.
+
+    `source_genome_file` (microbiome gene input): the source genome's FASTA.
+    Its k-mers are excluded only in the catalogue holding that file, and the
+    other catalogues are not searched for it.
+    """
+    print("\nChecking k-mer safety for on-target probes...")
+    probes = list(SeqIO.parse(probes_file, "fasta"))
+    if not probes:
+        return probes_file
+
+    from organism_registry import load_registry as _load_reg_kmer
+    _reg = _load_reg_kmer()
+    db_groups = _kmer_screen_groups(species, args, _reg)
     if not db_groups:
-        print(f"Warning: No genome files found for {k}-mer safety check")
+        print("Warning: No genome files found for k-mer safety check")
         return probes_file
 
     threads = args.parallelism or cpu_count()
+    unsafe_probes = set()
+    probe_match_details = {}   # {probe_id: {reference_id: n_offtarget_kmers}}
+    unsafe_by_group = {}
+    screened = 0
 
-    temp_kmer_file = os.path.join(output_base, 'temp_kmers.fa')
-    kmer_list = sorted(unique_kmers)
-    with open(temp_kmer_file, 'w', encoding='utf-8') as f:
-        for i, kmer in enumerate(kmer_list):
-            f.write(f">kmer_{i}\n{kmer}\n")
+    for label, files, host_in_microbe_run in db_groups:
+        k = args.kmer_k[label]
+        probe_to_kmers = {p.id: generate_14mers(str(p.seq), k) for p in probes}
+        unique_kmers = set()
+        for kmers in probe_to_kmers.values():
+            unique_kmers.update(kmers)
+        kmer_list = sorted(unique_kmers)
 
-    have_precomputed = (precomputed_group_counts is not None and
-                        all(lbl in precomputed_group_counts for lbl, _ in db_groups))
-    if have_precomputed:
-        backend = "fused GPU scan (precomputed)"
-    else:
-        backend = f"GPU (device {args.gpu_device})" if _gpu_kmer_enabled(args, k) else "Jellyfish"
-    print(f"Querying k-mer counts from genome database(s) [{backend}]...")
-    query_start = time.time()
-    genome_counts = {}
-    for label, files in db_groups:
+        have_precomputed = (precomputed_group_counts is not None and
+                            label in precomputed_group_counts)
+        if have_precomputed:
+            backend = "fused GPU scan (precomputed)"
+        else:
+            backend = f"GPU (device {args.gpu_device})" if _gpu_kmer_enabled(args, k) else "Jellyfish"
+        print(f"  [{label}] k={k}: {len(unique_kmers):,} unique {k}-mers from {len(probes)} probes "
+              f"({len(files)} files) [{backend}]")
+
+        query_start = time.time()
         if have_precomputed:
             counts = precomputed_group_counts[label]
         else:
-            print(f"  Counting {k}-mers for {label} ({len(files)} genome files)...")
-            counts = genome_kmer_counts(files, k, kmer_list, args, temp_kmer_file,
-                                        device=args.gpu_device, threads=threads,
-                                        label=label)
+            temp_kmer_file = os.path.join(output_base, f'temp_kmers_{label}.fa')
+            with open(temp_kmer_file, 'w', encoding='utf-8') as f:
+                for i, kmer in enumerate(kmer_list):
+                    f.write(f">kmer_{i}\n{kmer}\n")
+            try:
+                counts = genome_kmer_counts(files, k, kmer_list, args, temp_kmer_file,
+                                            device=args.gpu_device, threads=threads,
+                                            label=label)
+            finally:
+                os.remove(temp_kmer_file)
         if counts is None:
             print(f"  Error: Failed to count k-mers for {label}, skipping")
             continue
-        for kmer, c in counts.items():
-            genome_counts[kmer] = genome_counts.get(kmer, 0) + c
-    query_elapsed = time.time() - query_start
-    print(f"  Queried {len(genome_counts)} k-mers in {query_elapsed:.2f}s")
+        screened += 1
+        print(f"    Queried {len(counts):,} k-mers in {time.time() - query_start:.2f}s")
 
-    if not genome_counts:
+        # Self-exclusion (never for the host in a microbe run: every host hit
+        # is off-target there). Gene input: the source genome/transcripts.
+        # Microbiome probe input: each probe's own genome, matched by id.
+        source_counts = {}
+        per_probe_source = {}
+        if not host_in_microbe_run:
+            if source_genome_file:
+                src_real = os.path.realpath(source_genome_file)
+                if any(os.path.realpath(f) == src_real for f in files):
+                    source_seqs = [str(r.seq) for r in SeqIO.parse(source_genome_file, "fasta")]
+                    source_counts = count_self_genome_kmer_hits(source_seqs, k, unique_kmers)
+                    print(f"    Counted source-genome self-matches for {len(source_counts):,} "
+                          f"probe k-mers (self-match exclusion)")
+                else:
+                    print("    Source genome not in this catalogue: every match is off-target")
+            elif source_transcripts:
+                source_seqs = find_source_genome_sequences(files, source_transcripts)
+                if source_seqs:
+                    source_counts = count_self_genome_kmer_hits(source_seqs, k, unique_kmers)
+                    print(f"    Counted source-genome self-matches for {len(source_counts):,} "
+                          f"probe k-mers (self-match exclusion)")
+            if genome_self_match:
+                from probe_classifier import same_genome
+                own_seqs = {p.id: [] for p in probes}
+                for chrom_file in files:
+                    for rec in SeqIO.parse(chrom_file, "fasta"):
+                        for pid in own_seqs:
+                            if same_genome(pid, rec.id):
+                                own_seqs[pid].append(str(rec.seq))
+                                break
+                for p in probes:
+                    if own_seqs[p.id]:
+                        per_probe_source[p.id] = count_self_genome_kmer_hits(
+                            own_seqs[p.id], k, probe_to_kmers[p.id])
+                print(f"    Per-probe self-genome k-mer exclusion: "
+                      f"{len(per_probe_source)}/{len(probes)} probes matched a genome")
+
+        group_unsafe = set()
+        self_matches = 0
+        other_matches = 0
+        for probe_id, kmers in probe_to_kmers.items():
+            src = per_probe_source.get(probe_id, source_counts)
+            for kmer in kmers:
+                genome_count = counts.get(kmer, 0)
+                off_target = genome_count - src.get(kmer, 0)
+                if off_target > 0:
+                    other_matches += 1
+                    group_unsafe.add(probe_id)
+                    d = probe_match_details.setdefault(probe_id, {})
+                    d[label] = d.get(label, 0) + 1
+                elif genome_count > 0:
+                    self_matches += 1
+        unsafe_by_group[label] = len(group_unsafe)
+        unsafe_probes |= group_unsafe
+        print(f"    Self matches (excluded): {self_matches:,}; off-target matches: {other_matches:,}; "
+              f"unsafe probes: {len(group_unsafe)}")
+
+    # Per-probe off-target k-mer counts per reference, kept for the record
+    # the optional sample check reads (probe_screen.json).
+    args.kmer_probe_details = probe_match_details
+    args.kmer_screened_refs = [label for label, _f, _h in db_groups]
+
+    if not screened:
         print("Error: Failed to query any genome database, falling back to no k-mer filter")
         return probes_file
 
-    
-    source_counts = {}
-    source_seqs = []
-    if source_transcripts and chrom_files:
-        source_seqs = find_source_genome_sequences(chrom_files, source_transcripts)
-
-    if source_seqs:
-        # Only the probe k-mers are ever looked up in source_counts, so count
-        # just those (canonical, both strands) instead of every k-mer in the
-        # source genome. Identical lookups, without the per-position Seq() calls.
-        source_counts = count_self_genome_kmer_hits(source_seqs, k, unique_kmers)
-        print(f"  Counted source-genome self-matches for {len(source_counts)} probe k-mers (self-match exclusion)")
-
-    # Microbiome probe-input: each probe's own genome (matched by probe id ->
-    # contig prefix) is excluded per-probe, so only OTHER genomes count as
-    # off-target. A single global source set can't express this because a
-    # k-mer that is self for one probe is off-target for another.
-    per_probe_source = {}
-    if genome_self_match and chrom_files:
-        from probe_classifier import same_genome
-        own_seqs = {p.id: [] for p in probes}
-        for chrom_file in chrom_files:
-            for rec in SeqIO.parse(chrom_file, "fasta"):
-                for pid in own_seqs:
-                    if same_genome(pid, rec.id):
-                        own_seqs[pid].append(str(rec.seq))
-                        break
-        for p in probes:
-            per_probe_source[p.id] = count_self_genome_kmer_hits(
-                own_seqs.get(p.id, []), k, probe_to_kmers[p.id]
-            )
-        matched = sum(1 for p in probes if per_probe_source[p.id])
-        print(f"  Per-probe self-genome k-mer exclusion enabled ({matched}/{len(probes)} probes matched a genome)")
-
-    unsafe_probes = set()
-    probe_match_details = {}
-    total_self_matches = 0
-    total_other_matches = 0
-
-    for probe_id, kmers in probe_to_kmers.items():
-        src = per_probe_source.get(probe_id, source_counts)
-        for kmer in kmers:
-            genome_count = genome_counts.get(kmer, 0)
-            source_count = src.get(kmer, 0)
-            off_target = genome_count - source_count
-            if off_target > 0:
-                total_other_matches += 1
-                unsafe_probes.add(probe_id)
-                if probe_id not in probe_match_details:
-                    probe_match_details[probe_id] = {'total_matches': 0}
-                probe_match_details[probe_id]['total_matches'] += 1
-            elif genome_count > 0:
-                total_self_matches += 1
-
     print("K-mer filtering complete:")
-    print(f"  Self-gene matches (excluded): {total_self_matches:,}")
-    print(f"  Other-gene matches: {total_other_matches:,}")
     print(f"  Unsafe probes (off-target k-mer matches): {len(unsafe_probes)}")
-
-    report_start = time.time()
-    match_report_file = f'{output_base}/kmer_matches_report.txt'
 
     all_probe_ids = {p.id for p in probes}
     safe_probes_ids = all_probe_ids - unsafe_probes
+    screen_info = getattr(args, 'kmer_screen_info', {}) or {}
 
+    match_report_file = f'{output_base}/kmer_matches_report.txt'
     with open(match_report_file, 'w', encoding='utf-8') as f:
-        f.write(f"{k}-mer Match Report\n")
+        f.write("K-mer Match Report\n")
         f.write("=" * 80 + "\n\n")
+        f.write("Screen per reference (pass rate = chance a random probe of this length\n"
+                "has no k-mer in the reference: (1 - occupancy)^(L - k + 1))\n\n")
+        for label, _files, _h in db_groups:
+            info = screen_info.get(label, {})
+            f.write(f"  {label}: k={args.kmer_k[label]}")
+            if info.get('occupancy') is not None:
+                f.write(f", occupancy={info['occupancy']:.4g}")
+            if info.get('pass_rate_text'):
+                f.write(f", pass rate {info['pass_rate_text']}")
+            if info.get('source'):
+                f.write(f" [{info['source']}]")
+            f.write(f"; unsafe probes: {unsafe_by_group.get(label, 0)}\n")
+        f.write("\n")
         f.write(f"Total probes checked: {len(probes)}\n")
         f.write(f"Unsafe probes (k-mer matches): {len(unsafe_probes)}\n")
         f.write(f"Safe probes (no matches): {len(safe_probes_ids)}\n\n")
@@ -839,92 +1075,144 @@ def check_14mer_safety(probes_file, species, output_base, args, source_transcrip
         f.write("UNSAFE PROBES\n")
         f.write("=" * 80 + "\n\n")
         for probe_id in sorted(unsafe_probes):
-            if probe_id in probe_match_details:
-                d = probe_match_details[probe_id]
-                f.write(f"{probe_id}:\n")
-                f.write(f"  Total off-target k-mer matches: {d['total_matches']}\n\n")
-
-    report_elapsed = time.time() - report_start
-    print(f"Report generation took {report_elapsed:.2f}s")
+            d = probe_match_details.get(probe_id, {})
+            f.write(f"{probe_id}:\n")
+            f.write(f"  Total off-target k-mer matches: {sum(d.values())}\n")
+            if len(db_groups) > 1:
+                for label in sorted(d):
+                    f.write(f"    {label} (k={args.kmer_k[label]}): {d[label]}\n")
+            f.write("\n")
 
     safe_probes_file = f'{output_base}/safe_probes.fa'
     safe_probes = [p for p in probes if p.id not in unsafe_probes]
-
-    host_species = None
-    host_chrom_dir = None
-    if _reg.is_microbiome_species(species) and args.align_microbiome and args.align_host:
-        _host_obj, _ = _reg.get_microbiome(species)
-        if _host_obj:
-            host_species = _host_obj.id
-            host_chrom_dir = _host_obj.transcript_chunks_dir
-            print(f"\nSecondary safety check: Checking safe probe k-mers against {host_species} transcripts...")
-
-    if host_species:
-        if os.path.exists(host_chrom_dir):
-            host_chrom_files = [os.path.join(host_chrom_dir, f) for f in os.listdir(host_chrom_dir) if f.endswith('.fa')]
-
-            _host_precomputed = (precomputed_group_counts is not None and
-                                 host_species in precomputed_group_counts)
-            if _host_precomputed:
-                _hbackend = "fused GPU scan (precomputed)"
-            else:
-                _hbackend = f"GPU (device {args.gpu_device})" if _gpu_kmer_enabled(args, k) else "Jellyfish"
-            print(f"  Counting safe-probe {k}-mers against {host_species} [{_hbackend}]...")
-
-            safe_probe_ids = {p.id for p in safe_probes}
-            safe_kmers = set()
-            safe_kmer_to_probes = {}
-            for probe_id in safe_probe_ids:
-                for kmer in probe_to_kmers[probe_id]:
-                    safe_kmers.add(kmer)
-                    if kmer not in safe_kmer_to_probes:
-                        safe_kmer_to_probes[kmer] = []
-                    safe_kmer_to_probes[kmer].append(probe_id)
-
-            safe_kmer_list = sorted(safe_kmers)
-            temp_safe_kmer_file = os.path.join(output_base, 'temp_safe_kmers.fa')
-            with open(temp_safe_kmer_file, 'w', encoding='utf-8') as f:
-                for i, kmer in enumerate(safe_kmer_list):
-                    f.write(f">kmer_{i}\n{kmer}\n")
-
-            if _host_precomputed:
-                host_counts = precomputed_group_counts[host_species]
-            else:
-                host_counts = genome_kmer_counts(
-                    host_chrom_files, k, safe_kmer_list, args, temp_safe_kmer_file,
-                    device=args.gpu_device, threads=threads, label=host_species)
-            if host_counts is None:
-                print(f"  Warning: Failed to count {host_species} k-mers, skipping host check")
-                host_counts = {}
-                host_species = None
-
-            host_unsafe = set()
-            for kmer, count in host_counts.items():
-                if count > 0 and kmer in safe_kmer_to_probes:
-                    for probe_id in safe_kmer_to_probes[kmer]:
-                        host_unsafe.add(probe_id)
-
-            safe_probes = [p for p in safe_probes if p.id not in host_unsafe]
-
-            print(f"  Probes matching {host_species} transcripts: {len(host_unsafe)}")
-            print(f"  Final safe probes after {host_species} check: {len(safe_probes)}")
-
-            os.remove(temp_safe_kmer_file)
-        else:
-            print(f"  Warning: {host_species.capitalize()} transcript directory not found, skipping host check")
-
     SeqIO.write(safe_probes, safe_probes_file, "fasta")
 
     print("Safety check results:")
     print(f"  Total non-aligned probes: {len(probes)}")
-    print(f"  Unsafe probes (have {k}-mer matches): {len(unsafe_probes)}")
+    print(f"  Unsafe probes (have k-mer matches): {len(unsafe_probes)}")
     print(f"  Safe probes: {len(safe_probes)}")
     print(f"  Safe probes written to: {safe_probes_file}")
     print(f"  Match details report: {match_report_file}")
 
-    os.remove(temp_kmer_file)
-
     return safe_probes_file
+
+
+PROBE_SCREEN_FILE = 'probe_screen.json'
+
+
+def write_probe_screen(output_base, args, scenario, candidate_probes, stages,
+                       precomputed_group_counts, host_id, self_info):
+    """Record why each candidate probe was kept or rejected, with the settings
+    used, for the optional sample check (core/sample_check.py). Writing it
+    changes nothing in this run's results.
+
+    `stages` is {probe_id: 'kept' | 'alignment' | 'host_alignment' | 'kmer'}.
+    Host k-mer hits (number of the probe's k-mers found in the host at the
+    host's k) come from the fused scan, which counts every candidate; without
+    it they are known only for probes that reached the k-mer stage."""
+    details = getattr(args, 'kmer_probe_details', None) or {}
+    screened = set(getattr(args, 'kmer_screened_refs', None) or [])
+    host_counts = None
+    if host_id and precomputed_group_counts and host_id in precomputed_group_counts:
+        host_counts = precomputed_group_counts[host_id]
+    host_k = args.kmer_k.get(host_id) if host_id else None
+
+    probes = {}
+    for rec in candidate_probes:
+        pid = rec.id
+        stage = stages.get(pid, 'other')
+        entry = {'stage': stage}
+        if stage == 'kmer':
+            entry['kmer_offtarget'] = details.get(pid, {})
+        if host_id:
+            if host_counts is not None:
+                seq = str(rec.seq).upper()
+                entry['host_kmer_hits'] = sum(1 for km in generate_14mers(seq, host_k)
+                                              if host_counts.get(km, 0) > 0)
+            elif stage in ('kept', 'kmer') and host_id in screened:
+                entry['host_kmer_hits'] = details.get(pid, {}).get(host_id, 0)
+            else:
+                entry['host_kmer_hits'] = None
+        probes[pid] = entry
+
+    record = {
+        'version': 1,
+        'species': args.species,
+        'microbiomes': _selected_microbiome_ids(args),
+        'host': host_id,
+        'scenario': scenario,
+        'max_mismatches': args.max_mismatches,
+        'max_bulges': args.max_bulges,
+        'probe_length_min': int(args.probe_length),
+        'probe_length_max': int(getattr(args, 'probe_length_max', None) or args.probe_length),
+        'rna_dna_tm': bool(args.rna_dna_tm),
+        'kmer_k': dict(args.kmer_k),
+        'self': self_info,
+        'probes': probes,
+    }
+    try:
+        with open(os.path.join(output_base, PROBE_SCREEN_FILE), 'w', encoding='utf-8') as fh:
+            json.dump(record, fh)
+    except OSError as exc:
+        print(f"Warning: could not write {PROBE_SCREEN_FILE}: {exc}")
+
+
+WHOLE_CATALOGUE_FASTA = 'safe_probes_whole_catalogue.fa'
+WHOLE_CATALOGUE_SCORES = 'safe_probes_whole_catalogue_scores.csv'  # written as .txt
+
+
+def apply_sample_strains(output_base, args, candidate_probes, safe_records):
+    """The user listed the strains in their sample (--sample-strains). Keep the
+    whole-catalogue safe set as its own files, run the sample check
+    (core/sample_check.py) and make the sample safe set the job's safe set:
+    whole-catalogue safe probes without a k_list match to a listed strain,
+    plus probes rescued because their only off-target hits are outside the
+    list. Returns the new safe records. If the check fails, the safe set stays
+    the whole-catalogue set and sample_check.json records the failure."""
+    from sample_check import RESULT_FILE, run as run_sample_check, write_result
+
+    with open(args.sample_strains, encoding='utf-8') as fh:
+        tokens = [str(t) for t in json.load(fh)]
+    print("\n" + "=" * 80)
+    print(f"SAMPLE STRAINS: {len(tokens)} listed")
+    print("=" * 80)
+
+    whole_fa = os.path.join(output_base, WHOLE_CATALOGUE_FASTA)
+    SeqIO.write(safe_records, whole_fa, 'fasta')
+    whole_scores = os.path.join(output_base, WHOLE_CATALOGUE_SCORES)
+    if safe_records:
+        write_probe_metrics_report(whole_fa, whole_scores, rna_dna_hybrid=args.rna_dna_tm)
+    else:
+        with open(whole_scores.replace('.csv', '.txt'), 'w', encoding='utf-8') as f:
+            f.write("No safe probes found\n")
+
+    try:
+        result = run_sample_check(output_base, tokens)
+    except Exception as exc:  # keep the job's whole-catalogue result
+        traceback.print_exc()
+        write_result(output_base, {'status': 'failed', 'strains_input': tokens, 'error': str(exc)})
+        print(f"WARNING: sample check failed ({exc}); the safe probes are the whole-catalogue set")
+        return safe_records
+    result['strains_input'] = tokens
+    write_result(output_base, result)
+
+    by_id = {r.id: r for r in candidate_probes}
+    by_id.update({r.id: r for r in safe_records})
+    sample_records = [by_id[p] for p in result['sample_safe_ids'] if p in by_id]
+    with open(os.path.join(output_base, 'safe_probes.fa'), 'w', encoding='utf-8') as out:
+        SeqIO.write(sample_records, out, 'fasta')
+
+    c = result['counts']
+    k = result.get('kmer') or {}
+    print(f"Listed genomes used: {len(result['listed'])}; names not screened: {len(result['unresolved'])}")
+    if k:
+        print(f"k for the listed genomes: {k['k']} (pass rate {k['pass_rate']:.1%} at L={k['probe_length']}; "
+              f"cap {k['k_cap']})")
+    print(f"Whole-catalogue safe probes: {c['whole_catalogue_safe']:,} -> {WHOLE_CATALOGUE_FASTA}")
+    print(f"Flagged (match a listed strain at k={k.get('k')}; left out of the sample set): {c['flagged']:,}")
+    print(f"Rescued (off-target only outside the list): {c['rescued']:,}")
+    print(f"Safe probes in your sample: {c['sample_safe']:,} -> safe_probes.fa ({RESULT_FILE})")
+    return sample_records
 
 
 def main():
@@ -945,8 +1233,14 @@ def main():
                         help="Max bulges (indels) allowed in alignments (default: 0, no bulges)")
     parser.add_argument("--parallelism", "-p", type=int, default=None, help="Number of parallel worker threads")
     parser.add_argument("--task-id", help="Task ID for organizing outputs")
-    parser.add_argument("--kmer-length", type=int, default=16,
-                       help="K-mer length for safety check (minimum: 14, default: 16)")
+    parser.add_argument("--kmer-length", type=int, default=None,
+                       help="K-mer length for every reference's safety check (minimum: 14). "
+                            "Default: per reference, the smallest k whose random-probe pass "
+                            "rate is >= 90%% (from its kmer_occupancy.json); without a usable "
+                            "table, 21 for a microbial catalogue or 18 for a host transcriptome.")
+    parser.add_argument("--kmer-lengths", default="",
+                       help="Per-reference k, e.g. 'human=18,gut-microbe=21'. Overrides "
+                            "--kmer-length and the default for the references listed.")
     parser.add_argument("--skip-annotation", action="store_true",
                        help="Skip gene name annotation of SAM files")
     parser.add_argument("--align-microbiome", action="store_true", default=False,
@@ -957,6 +1251,9 @@ def main():
                     help="Tm filter range in °C, e.g. 42-47. Gene input defaults "
                          "to 42-47; probe input applies no Tm filter unless this "
                          "is given.")
+    parser.add_argument("--rna-dna-tm", action="store_true", default=False,
+                    help="Compute Tm with the RNA/DNA hybrid table (R_DNA_NN1) "
+                         "instead of DNA/DNA.")
     parser.add_argument("--gc-range", type=str, default=None,
                     help="GC content filter range in percent, e.g. 40-80. Gene "
                          "input defaults to 40-80; probe input applies no GC filter "
@@ -965,6 +1262,17 @@ def main():
                     help="Host-internal design: keep only probes whose every alignment is to the source transcript (rejects non-aligned and cross-transcript-aligned probes)")
     parser.add_argument("--microbe-mode", action="store_true", default=False,
                     help="Microbial probe design: treat input as microbial regardless of header. Skip source inference for host targets so every host alignment counts as off-target.")
+    parser.add_argument("--target-genome", default="",
+                    help="Microbiome gene input: the catalogue genome the input gene comes from "
+                         "(e.g. MGYG000000196); all its contigs count as self. 'none' = the target "
+                         "is not in the catalogue, so every alignment is off-target. Default: infer "
+                         "the source from exact probe matches.")
+    parser.add_argument("--sample-strains", default="",
+                    help="Optional JSON file: a list of the strains present in the sample (genome "
+                         "ids or species names). The job screens the whole catalogue as usual, then "
+                         "the safe set becomes the probes safe in that sample (see "
+                         "core/sample_check.py); the whole-catalogue set is kept as "
+                         "safe_probes_whole_catalogue.fa.")
     parser.add_argument("--gpu", choices=["auto", "on", "off"], default="auto",
                     help="GPU-accelerated k-mer counting: auto (use GPU if available), on (require GPU), off (force Jellyfish). Default: auto")
     parser.add_argument("--gpu-device", type=int, default=0,
@@ -977,14 +1285,8 @@ def main():
     if args.probe_length < 14 or args.probe_length > 50:
         print(f"Error: Probe length must be between 14 and 50 bp, got {args.probe_length}.")
         sys.exit(1)
-    if args.kmer_length < 14:
-        print(f"Error: K-mer length {args.kmer_length} is too small. Minimum k-mer length is 14.")
-        sys.exit(1)
     if args.max_bulges < 0:
         print(f"Error: Max bulges must be >= 0, got {args.max_bulges}.")
-        sys.exit(1)
-    if args.kmer_length > args.probe_length:
-        print(f"Error: K-mer length ({args.kmer_length}) exceeds probe length ({args.probe_length}). Please adjust k-mer length and try again.")
         sys.exit(1)
     if args.gene_sequence_stdin:
         args.gene_sequence = sys.stdin.read()
@@ -1037,11 +1339,9 @@ def main():
         if min_len < 14 or max_len > 50:
             print(f"Error: Probe lengths must be between 14 and 50 bp, got {min_len}-{max_len} bp.")
             return False
-        if args.kmer_length > min_len:
-            print(f"Error: K-mer length ({args.kmer_length}) exceeds the shortest probe ({min_len} bp). Lower --kmer-length to at most {min_len} bp and try again.")
-            return False
 
         args.probe_length = min_len
+        args.probe_length_max = max_len
         if min_len == max_len:
             print(f"Detected probe length: {min_len} bp")
         else:
@@ -1049,9 +1349,13 @@ def main():
         
     from organism_registry import load_registry as _load_reg
     _registry = _load_reg()
+    target_genome = None
     if _registry.is_microbiome_species(args.species):
         genome = None
         print(f"Using pre-existing {args.species} data")
+        target_genome = _resolve_target_genome(args, _registry, scenario)
+        if target_genome is False:
+            return False
     else:
         _host = _registry.get_host(args.species)
         if _host is None:
@@ -1097,6 +1401,9 @@ def main():
     else:
         output_base = 'output'
     os.makedirs(output_base, exist_ok=True)
+
+    if not resolve_kmer_lengths(args, _registry, output_base):
+        return False
 
     probes_out = f'{output_base}/candidate_probes.fa'
     sam_out = f'{output_base}/probe_alignments.sam'
@@ -1226,7 +1533,7 @@ def main():
         tm_max = min(100.0, tm_max)
     else:
         tm_min = tm_max = None
-    metrics = ProbeMetricsCalculator()
+    metrics = ProbeMetricsCalculator(rna_dna_hybrid=args.rna_dna_tm)
     candidates = list(SeqIO.parse(probes_out, 'fasta'))
     passed = []
     tm_rejected = 0
@@ -1321,13 +1628,17 @@ def main():
     gpu_aligned = False
     precomputed_group_counts = None
     alignment_start = time.time()
-    can_fuse = scan_groups and args.kmer_length <= _MAX_GPU_K
+    # Each reference group is k-mer counted at its own k in the same scan.
+    scan_k = {label: args.kmer_k[label] for label, _ in scan_groups if label in args.kmer_k}
+    can_fuse = (scan_groups and len(scan_k) == len(scan_groups)
+                and all(k <= _MAX_GPU_K for k in scan_k.values()))
     if can_fuse:
+        _k_desc = ', '.join(f"{label} k={k}" for label, k in scan_k.items())
         print(f"\nAligning {len(chrom_files)} files on GPU ({_dev_label}), "
-              f"fused with {args.kmer_length}-mer counting...")
+              f"fused with k-mer counting ({_k_desc})...")
         ok, _gc = gpu_align_and_count_multi(
             probes_out, scan_groups, sam_out, args.max_mismatches,
-            args.kmer_length, max_bulges=args.max_bulges, devices=gpu_devices,
+            scan_k, max_bulges=args.max_bulges, devices=gpu_devices,
             workers=parallelism, per_probe_cap=None)
         if ok:
             gpu_aligned = True
@@ -1433,6 +1744,13 @@ def main():
     
     gene_mappings = annotator.mappings if annotator and annotator.mappings else None
     genome_self_match = False
+    all_offtarget = False
+    # Microbiome gene input: the source genome's FASTA, so the k-mer stage
+    # reads only that file and skips catalogues that do not hold it.
+    source_genome_file = None
+    # Microbiome gene input: which catalogue genome counts as self, and how
+    # that was decided (written to source_info.json and shown on the job page).
+    source_report = None
     if scenario == "probe_sequence" and not args.host_internal_mode:
         source_transcripts = set()
         source_gene = None
@@ -1453,10 +1771,96 @@ def main():
         source_info = resolve_source_from_header(header, gene_mappings)
         source_transcripts = source_info['source_transcripts']
         source_gene = source_info['source_gene']
+    elif target_genome == 'none':
+        source_transcripts, source_gene = set(), None
+        all_offtarget = True
+        _index = _catalogue_index(args, _registry)
+        source_report = {'source_mode': 'none', 'source_warnings': check_target_absent(
+            filtered_sam, len(candidate_probes), set(_index.files), genome_of=_index.genome_of)}
+        print("\nTarget genome: not in the selected catalogues (set by user). No source genome; "
+              "every alignment counts as off-target.")
+        for w in source_report['source_warnings']:
+            print(f"WARNING: {w}")
+    elif target_genome:
+        tg_id, tg_path = target_genome
+        _index = _catalogue_index(args, _registry)
+        source_genome_file = tg_path
+        source_transcripts, source_gene = set(_index.contigs(tg_id)), None
+        species_name = _index.species([tg_id])[tg_id]
+        n_exact = len(exact_matches_by_genome(filtered_sam, _index.genome_of).get(tg_id, ()))
+        n_cand = len(candidate_probes)
+        warnings = []
+        if n_cand and n_exact < n_cand:
+            warnings.append(
+                f"The chosen genome {tg_id} matches only {n_exact:,} of {n_cand:,} candidate probes "
+                f"({n_exact / n_cand:.0%}) exactly; the input gene may come from a different strain "
+                f"or genome. Its hits still count as self.")
+        source_report = {'source_mode': 'user', 'source_genome': tg_id,
+                         'source_species': species_name,
+                         'source_catalogue': _index.catalogue[tg_id],
+                         'source_contigs': len(source_transcripts),
+                         'source_exact_probes': n_exact, 'candidate_probes': n_cand,
+                         'source_coverage': round(n_exact / n_cand, 4) if n_cand else 0.0,
+                         'source_warnings': warnings}
+        print(f"\nTarget genome: {tg_id}{f' ({species_name})' if species_name else ''}, "
+              f"{_index.catalogue[tg_id]}, set by user. "
+              f"All {len(source_transcripts):,} of its contigs count as self; every other "
+              f"alignment counts as off-target. Exact matches for {n_exact:,}/{n_cand:,} candidate probes.")
+        for w in warnings:
+            print(f"WARNING: {w}")
     else:
         source_info = infer_source_transcripts(filtered_sam, gene_mappings=gene_mappings, is_microbiome=is_microbiome)
         source_transcripts = source_info['source_transcripts']
         source_gene = source_info['source_gene']
+        if is_microbiome and scenario == 'gene_sequence' and source_info.get('top_reference'):
+            if not source_info['perfect']:
+                # The input gene would match its own genome exactly; with no
+                # exact match anywhere, the best inexact hit is a relative, not
+                # the target. Assign no source.
+                source_transcripts, source_gene = set(), None
+                all_offtarget = True
+                source_report = {
+                    'source_mode': 'none_inferred', 'source_warnings': [
+                        "No candidate probe matches any genome in the selected catalogues exactly, "
+                        "so the target is not in them. No source genome was assigned; every "
+                        "alignment counts as off-target."]}
+                print("No exact matches: no source genome assigned; every alignment counts as off-target.")
+            else:
+                _index = _catalogue_index(args, _registry)
+                report = assess_inferred_source(
+                    filtered_sam, source_info['top_reference'], len(candidate_probes),
+                    catalogue_genomes=set(_index.files), genome_of=_index.genome_of)
+                src = report['source_genome']
+                runner = report['runner_up_genome']
+                # Self = the whole source genome, as when the user names it.
+                if src in _index.files:
+                    source_genome_file = _index.files[src]
+                    source_transcripts = set(_index.contigs(src))
+                species_map = _index.species([g for g in (src, runner) if g])
+                source_report = {
+                    'source_mode': 'inferred',
+                    'source_genome': src,
+                    'source_species': species_map.get(src, ''),
+                    'source_catalogue': _index.catalogue.get(src, ''),
+                    'source_contigs': len(source_transcripts),
+                    'source_exact_probes': report['source_exact_probes'],
+                    'candidate_probes': report['candidate_probes'],
+                    'source_coverage': report['source_coverage'],
+                    'runner_up_genome': runner,
+                    'runner_up_species': species_map.get(runner or '', ''),
+                    'runner_up_catalogue': _index.catalogue.get(runner or '', ''),
+                    'runner_up_exact_probes': report['runner_up_exact_probes'],
+                    'source_warnings': report['warnings'],
+                }
+                print(f"Inferred source genome: {src}"
+                      f"{' (' + source_report['source_species'] + ')' if source_report['source_species'] else ''}"
+                      f"{', ' + source_report['source_catalogue'] if source_report['source_catalogue'] else ''}; "
+                      f"exact matches for {report['source_exact_probes']:,}/{report['candidate_probes']:,} "
+                      f"candidate probes ({report['source_coverage']:.0%}). All {len(source_transcripts):,} "
+                      f"of its contigs count as self. Not confirmed: if the target "
+                      f"is a different genome, re-run with the target genome set.")
+                for w in report['warnings']:
+                    print(f"WARNING: {w}")
 
     if args.host_internal_mode:
         safe_ids, _details = filter_probes_by_self_alignment(
@@ -1486,9 +1890,10 @@ def main():
             source_transcripts=source_transcripts, source_gene=source_gene,
             is_probe_input=(scenario == "probe_sequence"),
             genome_self_match=genome_self_match,
+            all_offtarget=all_offtarget,
         )
 
-    
+
     try:
         import json as _json
         with open(f'{output_base}/source_info.json', 'w', encoding='utf-8') as _sf:
@@ -1499,6 +1904,7 @@ def main():
                 'scenario': scenario,
                 'host_internal_mode': bool(args.host_internal_mode),
                 'genome_self_match': bool(genome_self_match),
+                **(source_report or {}),
             }, _sf)
     except OSError:
         pass
@@ -1514,12 +1920,17 @@ def main():
     self_aligned_safe_count = 0
 
     host_rejected_count = 0
+    # Stage at which each candidate was rejected (for probe_screen.json).
+    probe_stages = {}
     with open(non_aligned_probes_fa, 'w', encoding='utf-8') as out:
         for record in candidate_probes:
             probe_id = record.id
-            
+            if probe_id in probe_classifications and probe_classifications[probe_id]['status'] != 'safe':
+                probe_stages[probe_id] = 'alignment'
+
             if strict_host_reject and probe_id in host_aligned_probes:
                 host_rejected_count += 1
+                probe_stages[probe_id] = 'host_alignment'
                 continue
             if probe_id not in probe_classifications:
                 if args.host_internal_mode:
@@ -1542,6 +1953,13 @@ def main():
     print(f"  - Off-target alignments: {off_target_probes:,}")
     if source_gene:
         print(f"  - Inferred source gene: {source_gene}")
+    if source_report:
+        _mode = source_report['source_mode']
+        _desc = {'user': 'set by user', 'inferred': 'inferred, not confirmed',
+                 'none': 'none (target not in catalogue, set by user)',
+                 'none_inferred': 'none (no exact match in the catalogue)'}[_mode]
+        _g = source_report.get('source_genome')
+        print(f"  - Source genome (self): {_g + ', ' if _g else ''}{_desc}")
     print(f"Self-aligned safe probes: {self_aligned_safe_count:,}")
     print(f"Non-aligned probes: {non_aligned_count:,}")
     if strict_host_reject:
@@ -1553,17 +1971,19 @@ def main():
     safe_scores_csv = f'{output_base}/safe_probes_scores.csv'
 
     if total_on_target > 0:
-        print(f"\nPerforming {args.kmer_length}-mer safety check on {total_on_target:,} on-target probes...")
+        _k_desc = ', '.join(f"{ref} k={k}" for ref, k in args.kmer_k.items())
+        print(f"\nPerforming k-mer safety check ({_k_desc}) on {total_on_target:,} on-target probes...")
         print(f"  ({self_aligned_safe_count:,} self-aligned + {non_aligned_count:,} non-aligned)")
         kmer_result_file = check_14mer_safety(
             non_aligned_probes_fa, args.species, output_base, args,
             source_transcripts=source_transcripts,
             genome_self_match=genome_self_match,
             precomputed_group_counts=precomputed_group_counts,
+            source_genome_file=source_genome_file,
         )
         total_safe_count = len(list(SeqIO.parse(kmer_result_file, 'fasta')))
     else:
-        print(f"\nNo on-target probes to check for {args.kmer_length}-mer safety")
+        print("\nNo on-target probes to check for k-mer safety")
         total_safe_count = 0
         kmer_result_file = None
 
@@ -1573,11 +1993,43 @@ def main():
         for record in safe_records:
             SeqIO.write(record, out, "fasta")
 
+    # Record for the optional sample check (microbiome catalogue runs only).
+    if is_microbiome and args.align_microbiome:
+        kept_ids = {r.id for r in safe_records}
+        kmer_ids = ({r.id for r in SeqIO.parse(non_aligned_probes_fa, 'fasta')}
+                    if total_on_target > 0 else set())
+        for record in candidate_probes:
+            pid = record.id
+            if pid in probe_stages:
+                continue
+            if pid in kept_ids:
+                probe_stages[pid] = 'kept'
+            elif pid in kmer_ids:
+                probe_stages[pid] = 'kmer'
+        if genome_self_match:
+            self_info = {'mode': 'probe_genome'}
+        elif source_genome_file and source_report and source_report.get('source_genome'):
+            self_info = {'mode': 'source_genome', 'genome': source_report['source_genome']}
+        elif source_transcripts:
+            self_info = {'mode': 'contigs', 'contigs': sorted(source_transcripts)}
+        else:
+            self_info = {'mode': 'none'}
+        _screen_host = _registry.get_microbiome(args.species)[0] if args.align_host else None
+        write_probe_screen(output_base, args, scenario, candidate_probes, probe_stages,
+                           precomputed_group_counts, _screen_host.id if _screen_host else None,
+                           self_info)
+        if args.sample_strains:
+            safe_records = apply_sample_strains(output_base, args, candidate_probes, safe_records)
+            total_safe_count = len(safe_records)
+    elif args.sample_strains:
+        print("Note: --sample-strains ignored (it applies to runs screened against a microbiome catalogue)")
+
     print(f"\nTotal safe probes: {total_safe_count:,}")
 
     if total_safe_count > 0:
         print(f"\nMeasuring {total_safe_count} safe probes...")
-        write_probe_metrics_report(safe_probes_file, safe_scores_csv)
+        write_probe_metrics_report(safe_probes_file, safe_scores_csv,
+                                   rna_dna_hybrid=args.rna_dna_tm)
     else:
         print("\nNo safe probes to measure - creating empty metrics file...")
         with open(safe_scores_csv, 'w', encoding='utf-8') as f:
@@ -1622,4 +2074,4 @@ if __name__ == '__main__':
     os.makedirs('core', exist_ok=True)
     os.makedirs(DEFAULT_DIRS['gene'], exist_ok=True)
 
-    main()
+    sys.exit(0 if main() else 1)

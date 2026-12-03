@@ -174,13 +174,14 @@ def _is_self_alignment(rname, gene_label, source_gene, source_transcripts, sourc
 
 
 def count_sam_alignments(sam_path: str, source_gene=None, source_transcripts=None,
-                         genome_self_match=False) -> int:
+                         genome_self_match=False, exclude=None) -> int:
     """
     Count number of unique alignments in SAM file (excluding headers).
     Dedupes by (qname, rname, pos, strand) so primary+secondary records of
     the same hit count once. When `source_gene`/`source_transcripts` is
     provided, alignments that resolve to the source are excluded so the
-    count matches the off-target view.
+    count matches the off-target view. `exclude(qname, rname)` returning True
+    drops an alignment too (job with listed strains: hits to unlisted genomes).
     """
     source_transcripts = set(source_transcripts or [])
     source_transcripts_versionless = {t.split('.', 1)[0] for t in source_transcripts}
@@ -217,6 +218,8 @@ def count_sam_alignments(sam_path: str, source_gene=None, source_transcripts=Non
                     rname, gene_label, source_gene, source_transcripts, source_transcripts_versionless
                 ):
                     continue
+                if exclude is not None and exclude(qname, rname):
+                    continue
                 strand = '-' if (flag & 0x10) else '+'
                 seen.add((qname, rname, pos, strand))
         return len(seen)
@@ -225,14 +228,16 @@ def count_sam_alignments(sam_path: str, source_gene=None, source_transcripts=Non
         return 0
 
 
-def parse_sam_file(sam_path: str, offset: int = 0, limit: int = None, mismatch_filter: int = None, probe_id_filter: str = None, source_gene=None, source_transcripts=None, genome_self_match=False) -> List[Dict[str, Any]]:
+def parse_sam_file(sam_path: str, offset: int = 0, limit: int = None, mismatch_filter: int = None, probe_id_filter: str = None, source_gene=None, source_transcripts=None, genome_self_match=False, exclude=None) -> List[Dict[str, Any]]:
     """
     Parse SAM file and extract alignment information with pagination support.
     Handles * sequences by tracking the last valid sequence per probe.
     Dedupes records that share (qname, rname, pos, strand) — some alignment
     runs emit both primary and secondary records for the same hit. When
     `source_gene`/`source_transcripts` is provided, alignments to the source
-    are skipped so callers see off-target hits only.
+    are skipped so callers see off-target hits only. `exclude(qname, rname)`
+    returning True skips an alignment too (job with listed strains: hits to
+    genomes outside the list are not off-target).
     """
     alignments = []
     skipped = 0
@@ -291,6 +296,8 @@ def parse_sam_file(sam_path: str, offset: int = 0, limit: int = None, mismatch_f
                 if self_filter_active and _is_self_alignment(
                     rname, gene_id, source_gene, source_transcripts_set, source_transcripts_versionless
                 ):
+                    continue
+                if exclude is not None and exclude(qname, rname):
                     continue
 
                 strand_key = '-' if (flag & 0x10) else '+'

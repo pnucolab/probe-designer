@@ -4,6 +4,7 @@
   import { quintOut } from 'svelte/easing';
   import JBrowseViewer from './JBrowseViewer.svelte';
   import Button from './Button.svelte';
+  import SampleStrainsSummary from './SampleStrainsSummary.svelte';
   export let jobId;
   let status = null;
   let info = null;
@@ -101,6 +102,109 @@
     loadProbeRiskSummary();
   }
 
+  // Per-reference k-mer screen settings (kmer_screen.json): the k used and the
+  // chance pass rate (1 - occupancy)^(L - k + 1) for each screened reference.
+  let kmerScreen = null;
+  let kmerScreenRequested = false;
+  async function loadKmerScreen() {
+    kmerScreenRequested = true;
+    try {
+      const res = await fetch(`/jobs/${jobId}/download/kmer_screen.json`);
+      if (res.ok) kmerScreen = await res.json();
+    } catch (err) {
+      console.warn('Failed to load kmer_screen.json:', err);
+    }
+  }
+  $: if (!kmerScreenRequested && files.some(f => f.filename === 'kmer_screen.json')) {
+    loadKmerScreen();
+  }
+  // Which catalogue genome counted as self (source_info.json, microbial gene
+  // input): set by the user, inferred from exact matches, or none.
+  let sourceInfo = null;
+  let sourceInfoRequested = false;
+  async function loadSourceInfo() {
+    sourceInfoRequested = true;
+    try {
+      const res = await fetch(`/jobs/${jobId}/download/source_info.json`);
+      if (res.ok) sourceInfo = await res.json();
+    } catch (err) {
+      console.warn('Failed to load source_info.json:', err);
+    }
+  }
+  $: if (!sourceInfoRequested && files.some(f => f.filename === 'source_info.json')) {
+    loadSourceInfo();
+  }
+  $: sourceWarnings = sourceInfo?.source_warnings || [];
+  // Strains listed on the form (sample_check.json): the listed strains and the
+  // host are the off-target background; hits to other genomes do not count.
+  let sampleCheck = null;
+  let sampleCheckRequested = false;
+  async function loadSampleCheck() {
+    sampleCheckRequested = true;
+    try {
+      const res = await fetch(`/jobs/${jobId}/download/sample_check.json`);
+      if (res.ok) sampleCheck = await res.json();
+    } catch (err) {
+      console.warn('Failed to load sample_check.json:', err);
+    }
+  }
+  $: if (!sampleCheckRequested && files.some(f => f.filename === 'sample_check.json')) {
+    loadSampleCheck();
+  }
+  $: sampleDone = sampleCheck?.status === 'done';
+  // Passed the alignment screen. With listed strains, alignments to genomes
+  // outside the list do not count, so probes rejected only for those pass too.
+  // (Lists checked before passed_alignment_extra existed: count the rescued
+  // probes that the standard screen rejected at the alignment stage.)
+  $: passedAlignment = (info?.stats?.non_aligned_probes ?? 0) + (sampleDone
+    ? (sampleCheck.counts.passed_alignment_extra
+       ?? (sampleCheck.rescued || []).filter(r => ['alignment', 'host_alignment'].includes(r.originally_rejected?.stage)).length)
+    : 0);
+  // With listed strains, the k-mer screen that decides the safe probes is the
+  // one against the listed genomes (at their own k) and the host; the
+  // catalogue rows are left out.
+  $: kmerScreenRows = !kmerScreen ? [] : sampleDone
+    ? [
+        ...(sampleCheck.kmer ? [{
+          id: 'listed-strains',
+          name: `Listed strains (${sampleCheck.listed.length} genome${sampleCheck.listed.length === 1 ? '' : 's'})`,
+          k: sampleCheck.kmer.k,
+          source: sampleCheck.kmer.reached_target ? 'default' : 'best available',
+          pass_rate_max_length: sampleCheck.kmer.pass_rate,
+          pass_rate_min_length: sampleCheck.kmer.pass_rate,
+          probe_length_min: sampleCheck.kmer.probe_length,
+          probe_length_max: sampleCheck.kmer.probe_length,
+        }] : []),
+        ...Object.entries(kmerScreen.references || {})
+          .filter(([id]) => id === sampleCheck.host)
+          .map(([id, r]) => ({ id, ...r })),
+      ]
+    : Object.entries(kmerScreen.references || {}).map(([id, r]) => ({ id, ...r }));
+  function formatPassRate(r) {
+    const hi = r.pass_rate_max_length;
+    const lo = r.pass_rate_min_length;
+    if (hi === null || hi === undefined) {
+      // Fallback or no table: the pipeline's pass_rate_text says why ("unknown (...)").
+      const t = r.pass_rate_text || '';
+      return t.startsWith('unknown') ? t : 'unknown';
+    }
+    const pct = (x) => `${(x * 100).toFixed(1)}%`;
+    if (r.probe_length_min === r.probe_length_max) return `${pct(hi)} (L = ${r.probe_length_max} nt)`;
+    return `${pct(hi)} (L = ${r.probe_length_max} nt) to ${pct(lo)} (L = ${r.probe_length_min} nt)`;
+  }
+  function kSourceLabel(source) {
+    if (!source) return '';
+    if (source.startsWith('set by user')) return 'set by user';
+    if (source.startsWith('fallback')) {
+      return source.includes('out of date')
+        ? 'fallback (occupancy table out of date)'
+        : 'fallback (no occupancy table)';
+    }
+    if (source.includes('capped')) return 'capped at shortest probe';
+    if (source.includes('best available')) return 'best available (< 90%)';
+    return 'default';
+  }
+
   async function openKmerReportInTab() {
     if (kmerReportOpening) return;
     kmerReportOpening = true;
@@ -116,6 +220,54 @@
       alert(`Failed to open report: ${err.message || err}`);
     } finally {
       kmerReportOpening = false;
+    }
+  }
+
+  // Off-target alignments (the risk_report TSV) shown as an HTML table in a new tab.
+  let offTargetViewOpening = false;
+  async function openOffTargetView() {
+    if (offTargetViewOpening) return;
+    offTargetViewOpening = true;
+    try {
+      const res = await fetch(`/jobs/${jobId}/alignments/download?risk_report=true`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const lines = (await res.text()).split('\n').filter(l => l.trim() !== '');
+      const esc = (s) => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      const header = (lines.shift() || '').split('\t');
+      const seqCols = new Set(['Probe Sequence', 'Target Sequence']);
+      const th = header.map(h => `<th>${esc(h)}</th>`).join('');
+      // Mismatched bases come lowercase in the target sequence; show them in red.
+      const cell = (v, h) => h === 'Target Sequence'
+        ? esc(v).replace(/[a-z]+/g, m => `<span class="mm">${m}</span>`)
+        : esc(v);
+      const rows = lines.map(l => '<tr>' + l.split('\t').map((v, i) =>
+        `<td${seqCols.has(header[i]) ? ' class="seq"' : ''}>${cell(v, header[i])}</td>`).join('') + '</tr>').join('\n');
+      const probes = new Set(lines.map(l => l.split('\t')[0])).size;
+      const html = `<!doctype html><html><head><meta charset="utf-8">
+<title>Off-target alignments - ${esc(jobId)}</title>
+<${'style'}>
+  body { font-family: system-ui, sans-serif; margin: 24px; color: #111827; background: #fff; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  p { font-size: 13px; color: #6b7280; margin: 0 0 16px; }
+  table { border-collapse: collapse; font-size: 13px; }
+  th, td { border: 1px solid #e5e7eb; padding: 6px 8px; text-align: left; white-space: nowrap; }
+  th { background: #f3f4f6; position: sticky; top: 0; }
+  tr:nth-child(even) td { background: #f9fafb; }
+  td.seq { font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .mm { color: #dc2626; font-weight: 700; }
+</${'style'}></head><body>
+<h1>Off-target alignments</h1>
+<p>Job ${esc(jobId)} &middot; ${lines.length} alignment${lines.length === 1 ? '' : 's'} from ${probes} probe${probes === 1 ? '' : 's'} that failed the alignment screen. Mismatched bases are shown in <span class="mm">red lowercase</span>.</p>
+<table><thead><tr>${th}</tr></thead><tbody>
+${rows}
+</tbody></table></body></html>`;
+      const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+      window.open(url, '_blank');
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (err) {
+      alert(`Failed to open off-target alignments: ${err.message || err}`);
+    } finally {
+      offTargetViewOpening = false;
     }
   }
 
@@ -219,10 +371,7 @@
   // Probes with off-target k-mer matches = those k-mer-checked (non-aligned /
   // self-aligned-safe) minus those that passed. This is the count reported by
   // the k-mer match report, distinct from full-length SAM alignments.
-  $: kmerOffTargetProbes = Math.max(
-    0,
-    (info?.stats?.non_aligned_probes ?? 0) - (info?.stats?.safe_probes ?? 0)
-  );
+  $: kmerOffTargetProbes = Math.max(0, passedAlignment - (info?.stats?.safe_probes ?? 0));
 
   $: paginatedProbes = filteredSafeProbes.slice(
     (safeProbesPage - 1) * safeProbesPageSize,
@@ -743,7 +892,8 @@
         }
       }
 
-      if (status === 'SUCCESS' || status === 'FAILURE') {
+      // Results are only loaded for a successful job (a failed one shows just the status table).
+      if (status === 'SUCCESS') {
         const filesRes = await fetch(`/jobs/${jobId}/files`);
         if (filesRes.ok) files = await filesRes.json().then(r => r.files || []);
 
@@ -809,7 +959,7 @@
       clearInterval(intervalId);
     };
   });
-  $: if (status === 'SUCCESS' && info?.stats?.non_aligned_probes > 0 && safeProbes.length === 0 && !safeProbesFetched) {
+  $: if (status === 'SUCCESS' && (info?.stats?.non_aligned_probes > 0 || info?.stats?.safe_probes > 0) && safeProbes.length === 0 && !safeProbesFetched) {
     fetchSafeProbes();
   }
 
@@ -820,7 +970,7 @@
     const rows = filteredSafeProbes.map(p => [
       p.probe_id, p.sequence, p.tm.toFixed(1),
       p.gc_content.toFixed(1), p.complexity.toFixed(2), p.sec_struct.toFixed(2),
-      p.order_ready || reverseComplement(p.sequence)
+      p.order_ready || reverseComplement(p.sequence),
     ].join('\t'));
     const tsv = [headers.join('\t'), ...rows].join('\n');
     const blob = new Blob([tsv], { type: 'text/tab-separated-values' });
@@ -878,6 +1028,9 @@
       </tr>
     </tbody>
   </table>
+  <!-- A failed job shows only the status table above; partial results from a
+       failed run are not reliable, so nothing else is rendered. -->
+  {#if status !== 'FAILURE'}
   {#if info && info.stats}
   <div
     style="
@@ -948,9 +1101,18 @@
     >
       <thead>
         <tr style="background:#f3f4f6;">
-          <th style="padding:10px; border:1px solid #d1d5db; text-align:center; font-weight:700;">Total Candidate Probes</th>
-          <th style="padding:10px; border:1px solid #d1d5db; text-align:center; font-weight:700;">Total Potential On-target Probes</th>
-          <th style="padding:10px; border:1px solid #d1d5db; text-align:center; font-weight:700;">Total Safe Probes </th>
+          <th style="padding:10px; border:1px solid #d1d5db; text-align:center; font-weight:700;">Candidate Probes</th>
+          <th style="padding:10px; border:1px solid #d1d5db; text-align:center; font-weight:700;">
+            Passed Alignment Screen
+            {#if info.stats.max_mismatches != null}
+              <div style="font-size:12px; font-weight:400; color:#6b7280;">
+                no off-target hit{sampleDone ? ' in the listed strains or host' : ''} (≤ {info.stats.max_mismatches} mismatches, ≤ {info.stats.max_bulges ?? 0} bulges)
+              </div>
+            {/if}
+          </th>
+          <th style="padding:10px; border:1px solid #d1d5db; text-align:center; font-weight:700;">
+            {sampleDone ? 'Safe Probes' : 'Passed K-mer Screen (Safe Probes)'}
+          </th>
           <th style="padding:10px; border:1px solid #d1d5db; text-align:center; font-weight:700;">K-mer Filter Result</th>
         </tr>
       </thead>
@@ -961,10 +1123,10 @@
             {formatNumber(info.stats.candidate_probes)}
           </td>
           <td style="padding:12px; border:1px solid #e5e7eb; text-align:center; line-height:1.6;">
-            <div>{formatNumber(info.stats.non_aligned_probes)}</div>
-            {#if info.stats.non_aligned_probes > 0}
+            <div>{formatNumber(passedAlignment)}</div>
+            {#if !sampleDone && info.stats.non_aligned_probes > 0}
               {#each files as f}
-                {#if f.filename.toLowerCase() === 'safe_probes.fa'}
+                {#if f.filename.toLowerCase() === 'non_aligned_probes.fa'}
                   <a
                     href={`/jobs/${jobId}/download/${f.filename}`}
                     class="download-link"
@@ -972,7 +1134,7 @@
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
                       <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>
                     </svg>
-                    <span>Download Potential On-target Probes</span>
+                    <span>Download (FASTA)</span>
                   </a>
                 {/if}
               {/each}
@@ -982,6 +1144,17 @@
             <div>{formatNumber(info.stats.safe_probes || 0)}</div>
             {#if info.stats.safe_probes > 0}
             {#each files as f}
+              {#if f.filename.toLowerCase() === 'safe_probes.fa'}
+                <a
+                  href={`/jobs/${jobId}/download/${f.filename}`}
+                  class="download-link"
+                >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>
+                </svg>
+                <span>Download (FASTA)</span>
+                </a>
+              {/if}
               {#if f.filename.toLowerCase() === 'safe_probes_scores.txt'}
                 <a
                   href={`/jobs/${jobId}/download/${f.filename}`}
@@ -990,7 +1163,7 @@
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
                   <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>
                 </svg>
-                <span>Download Safe Probes</span>
+                <span>Download metrics table</span>
                 </a>
               {/if}
             {/each}
@@ -998,7 +1171,7 @@
           </td>
 
           <td style="padding:12px; border:1px solid #e5e7eb; text-align:center; line-height:1.6;">
-            {#if info.stats.non_aligned_probes > 0}
+            {#if passedAlignment > 0}
             {#each files as f}
               {#if f.filename.toLowerCase() === 'kmer_matches_report.txt'}
                 <a
@@ -1030,14 +1203,80 @@
       </tbody>
     </table>
     {/if}
+    {#if sourceInfo && sourceInfo.source_mode}
+      <h4 style="margin:16px 0 8px 0; font-weight:600; font-size:14px;">Source Genome (treated as self)</h4>
+      <div style="padding:10px 12px; background:white; border:1px solid {sourceWarnings.length ? '#f59e0b' : '#d1d5db'}; border-radius:6px; font-size:14px; color:#111; line-height:1.6;">
+        {#if sourceInfo.source_mode === 'user'}
+          <div><strong>{sourceInfo.source_genome}</strong>{sourceInfo.source_species ? ` (${sourceInfo.source_species})` : ''}{sourceInfo.source_catalogue ? ` · ${sourceInfo.source_catalogue}` : ''} · set by user</div>
+          <div style="font-size:12px; color:#6b7280;">
+            All {formatNumber(sourceInfo.source_contigs)} contigs of this genome count as self; hits to every other genome count as off-target.
+            {#if sourceInfo.candidate_probes}Exact matches for {formatNumber(sourceInfo.source_exact_probes)} of {formatNumber(sourceInfo.candidate_probes)} candidate probes ({(sourceInfo.source_coverage * 100).toFixed(0)}%).{/if}
+          </div>
+        {:else if sourceInfo.source_mode === 'inferred'}
+          <div><strong>{sourceInfo.source_genome}</strong>{sourceInfo.source_species ? ` (${sourceInfo.source_species})` : ''}{sourceInfo.source_catalogue ? ` · ${sourceInfo.source_catalogue}` : ''} · inferred from exact matches, not confirmed</div>
+          <div style="font-size:12px; color:#6b7280;">
+            Exact matches for {formatNumber(sourceInfo.source_exact_probes)} of {formatNumber(sourceInfo.candidate_probes)} candidate probes
+            ({(sourceInfo.source_coverage * 100).toFixed(0)}%){#if sourceInfo.runner_up_genome}; next best: {sourceInfo.runner_up_genome}{sourceInfo.runner_up_species ? ` (${sourceInfo.runner_up_species})` : ''}{sourceInfo.runner_up_catalogue && sourceInfo.runner_up_catalogue !== sourceInfo.source_catalogue ? `, ${sourceInfo.runner_up_catalogue}` : ''}, {formatNumber(sourceInfo.runner_up_exact_probes)}{/if}.
+            {sourceInfo.source_contigs ? `All ${formatNumber(sourceInfo.source_contigs)} contigs of this genome count as self.` : "Hits to this genome's matching contig are not counted as off-target."} If your target is a different organism,
+            re-run with Target Genome set to it, or to "Not in the selected catalogues".
+          </div>
+        {:else if sourceInfo.source_mode === 'none'}
+          <div><strong>None</strong> · target not in the selected catalogues (set by user)</div>
+          <div style="font-size:12px; color:#6b7280;">Every hit in the selected catalogues counts as off-target.</div>
+        {:else if sourceInfo.source_mode === 'none_inferred'}
+          <div><strong>None</strong> · no exact match in the selected catalogues</div>
+          <div style="font-size:12px; color:#6b7280;">Every hit in the selected catalogues counts as off-target.</div>
+        {/if}
+        {#each sourceWarnings as w}
+          <div style="margin-top:6px; font-size:13px; color:#b45309;">⚠️ {w}</div>
+        {/each}
+      </div>
+    {/if}
+    {#if kmerScreenRows.length > 0}
+      <h4 style="margin:16px 0 8px 0; font-weight:600; font-size:14px;">K-mer Screen per Reference</h4>
+      <table style="width:100%; border-collapse:collapse; font-size:14px; color:#111; border:1px solid #d1d5db;">
+        <thead>
+          <tr style="background:#f3f4f6;">
+            <th style="padding:8px 10px; border:1px solid #d1d5db; text-align:left; font-weight:700;">Reference</th>
+            <th style="padding:8px 10px; border:1px solid #d1d5db; text-align:center; font-weight:700;">k</th>
+            <th style="padding:8px 10px; border:1px solid #d1d5db; text-align:left; font-weight:700;">Chance pass rate</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each kmerScreenRows as r (r.id)}
+            {@const low = r.pass_rate_max_length !== null && r.pass_rate_max_length !== undefined
+              && r.pass_rate_max_length < (kmerScreen.target_pass_rate ?? 0.9)}
+            <tr style="background:white;">
+              <td style="padding:8px 10px; border:1px solid #e5e7eb;">{r.name || r.id}</td>
+              <td style="padding:8px 10px; border:1px solid #e5e7eb; text-align:center;">
+                <div>{r.k}</div>
+                <div style="font-size:11px; color:#6b7280;">{kSourceLabel(r.source)}</div>
+              </td>
+              <td style="padding:8px 10px; border:1px solid #e5e7eb; color:{low || r.pass_rate_max_length == null ? '#b45309' : '#111'};">
+                {formatPassRate(r)}
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+      <p style="margin:6px 0 0 0; font-size:12px; color:#6b7280; line-height:1.5;">
+        <strong>Chance pass rate:</strong> the chance that a random, unrelated probe of this length passes the
+        screen, meaning none of its k-base stretches occurs anywhere in the reference. A low value means many
+        probes are rejected by coincidence rather than because of a real off-target match. By default, k is the
+        smallest value that gives a chance pass rate of at least {Math.round((kmerScreen.target_pass_rate ?? 0.9) * 100)}%.
+      </p>
+    {/if}
+    {#if sampleCheck}
+      <SampleStrainsSummary check={sampleCheck} />
+    {/if}
   </div>
 {/if}
   
-  {#if info && info.stats && info.stats.non_aligned_probes > 0}
+  {#if info && info.stats && (info.stats.non_aligned_probes > 0 || info.stats.safe_probes > 0)}
     
     <div style="margin-top:1.5rem;">
             <h3 style="margin:0 0 12px 0; font-weight:600; font-size:16px;">
-        Safe Probe Scoring Details ({formatNumber(info.stats.safe_probes)} probes)
+        Safe Probe Details ({formatNumber(info.stats.safe_probes)} probes)
       </h3>
 
       {#if true}
@@ -1046,11 +1285,11 @@
           {#if loadingSafeProbes}
             <div style="padding:40px; text-align:center;">
               <div class="spinner" style="width:32px; height:32px; margin:0 auto 12px;"></div>
-              <p style="color:#6b7280; margin:0;">Loading probe scores...</p>
+              <p style="color:#6b7280; margin:0;">Loading probe details...</p>
             </div>
           {:else if safeProbesFetched && safeProbes.length === 0}
             <div style="padding:40px; text-align:center;">
-              <p style="color:#6b7280; margin:0;">No safe probes found for scoring.</p>
+              <p style="color:#6b7280; margin:0;">No safe probes found.</p>
               {#if info && info.stats && info.stats.non_aligned_probes > 0 && (info.stats.safe_probes === 0 || !info.stats.safe_probes)}
                 <div style="
                   margin-top:16px;
@@ -1135,7 +1374,9 @@
                 <tbody>
                   {#each paginatedProbes as probe, idx (idx + safeProbesPage * safeProbesPageSize)}
                     <tr style="border-bottom:1px solid #e5e7eb;">
-                      <td style="padding:10px; font-family:monospace; color:#1f2937;">{probe.probe_id}</td>
+                      <td style="padding:10px; font-family:monospace; color:#1f2937;">
+                        {probe.probe_id}
+                      </td>
                       <td style="padding:10px; font-family:monospace; font-size:12px; white-space:nowrap;">{probe.sequence}</td>
                       <td style="padding:10px; font-family:monospace; font-size:12px; white-space:nowrap;">{probe.order_ready}</td>
                       <td style="padding:10px; text-align:center; font-family:monospace;">{probe.tm.toFixed(1)}</td>
@@ -1213,7 +1454,8 @@
       {/if}
     </div>
   {/if}
-  
+
+
   {#if status === 'SUCCESS' && sequenceLength > 0 && inputType === 'gene_sequence' && info.stats.candidate_probes > 0}
     <div style="margin-top:1.5rem;">
       <h3 style="margin:0 0 12px 0; font-weight:600; font-size:16px;">Probe Alignment Browser</h3>
@@ -1247,7 +1489,19 @@
             Probes are grouped by off-target risk. <strong>Safe</strong> = no off-target hits. <strong>Medium risk</strong> = either a failing k-mer match or an off-target alignment with 1–2 mismatches. <strong>High risk</strong> = exact off-target match to another gene. <strong>No alignment</strong> = probe doesn't bind the source gene at all.
           </p>
           {#if probeRiskSummary.medium_risk_mismatch + probeRiskSummary.high_risk > 0}
-            <div style="margin-top:10px;">
+            <div style="margin-top:10px; display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+              <button
+                type="button"
+                class="download-link"
+                style="border:none; cursor:pointer;"
+                disabled={offTargetViewOpening}
+                on:click={openOffTargetView}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7zM19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7z"/>
+                </svg>
+                <span>{offTargetViewOpening ? 'Opening…' : `View off-target alignments (${(probeRiskSummary.medium_risk_mismatch + probeRiskSummary.high_risk).toLocaleString()} probes)`}</span>
+              </button>
               <a
                 href={`/jobs/${jobId}/alignments/download?risk_report=true`}
                 class="download-link"
@@ -1255,7 +1509,7 @@
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
                   <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>
                 </svg>
-                <span>Download medium/high risk report ({(probeRiskSummary.medium_risk_mismatch + probeRiskSummary.high_risk).toLocaleString()} probes)</span>
+                <span>Download (TSV)</span>
               </a>
             </div>
           {/if}
@@ -1550,6 +1804,18 @@
             <span>Download all alignments ({totalAlignments.toLocaleString()})</span>
           </a>
           {#if probeRiskSummary && probeRiskSummary.medium_risk_mismatch + probeRiskSummary.high_risk > 0}
+            <button
+              type="button"
+              class="download-link"
+              style="border:none; cursor:pointer;"
+              disabled={offTargetViewOpening}
+              on:click={openOffTargetView}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7zM19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7z"/>
+              </svg>
+              <span>{offTargetViewOpening ? 'Opening…' : `View off-target alignments (${(probeRiskSummary.medium_risk_mismatch + probeRiskSummary.high_risk).toLocaleString()} probes)`}</span>
+            </button>
             <a
               href={`/jobs/${jobId}/alignments/download?risk_report=true`}
               class="download-link"
@@ -1557,7 +1823,7 @@
               <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
                 <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>
               </svg>
-              <span>Download medium/high risk report ({(probeRiskSummary.medium_risk_mismatch + probeRiskSummary.high_risk).toLocaleString()} probes)</span>
+              <span>Download (TSV)</span>
             </a>
           {/if}
         </div>
@@ -1710,6 +1976,7 @@
         </div>
       {/if}
     </div>
+  {/if}
   {/if}
 
 </div>

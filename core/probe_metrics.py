@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 from collections import Counter
 from Bio.SeqUtils import MeltingTemp as mt
 from Bio.SeqUtils import gc_fraction
+from Bio.Seq import reverse_complement
 import primer3
 
 
@@ -27,7 +28,8 @@ class ProbeMetricsCalculator:
                  dnac1_nM: float = 25.0,
                  dnac2_nM: float = 25.0,
                  max_homopolymer: int = 5,
-                 enable_hard_filters: bool = True):
+                 enable_hard_filters: bool = True,
+                 rna_dna_hybrid: bool = False):
         """
         Initialize the calculator with experimental conditions.
 
@@ -38,6 +40,8 @@ class ProbeMetricsCalculator:
             dnac1_nM: Concentration of higher concentration strand in nM (default 25)
             dnac2_nM: Concentration of lower concentration strand in nM (default 25)
             max_homopolymer: Maximum allowed homopolymer run (default 5)
+            rna_dna_hybrid: Use RNA/DNA NN table (R_DNA_NN1) instead of
+                DNA/DNA (default False)
         """
         self.T_celsius = temperature_celsius
         self.formamide = formamide_percent
@@ -46,6 +50,7 @@ class ProbeMetricsCalculator:
         self.dnac2 = dnac2_nM
         self.max_homopolymer = max_homopolymer
         self.enable_hard_filters = enable_hard_filters
+        self.rna_dna_hybrid = rna_dna_hybrid
 
     def calculate_tm(self, sequence: str) -> float:
         """
@@ -56,8 +61,14 @@ class ProbeMetricsCalculator:
         display unit at each edge - a probe at 41.995 C would clear a 42 C
         floor. Rounding belongs where the value is reported, not here.
         """
-        tmval = mt.Tm_NN(sequence, Na=self.na_conc_mM,
-                         dnac1=self.dnac1, dnac2=self.dnac2)
+        if self.rna_dna_hybrid:
+            # R_DNA_NN1 expects the RNA (target) strand: the probe's reverse complement.
+            tmval = mt.Tm_NN(reverse_complement(sequence), Na=self.na_conc_mM,
+                             dnac1=self.dnac1, dnac2=self.dnac2,
+                             nn_table=mt.R_DNA_NN1)
+        else:
+            tmval = mt.Tm_NN(sequence, Na=self.na_conc_mM,
+                             dnac1=self.dnac1, dnac2=self.dnac2)
         return mt.chem_correction(tmval, fmd=self.formamide)
 
     def calculate_gc_content(self, sequence: str) -> float:

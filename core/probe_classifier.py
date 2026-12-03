@@ -110,7 +110,100 @@ def infer_source_transcripts(sam_file, gene_mappings=None, is_microbiome=False):
     else:
         print(f"Source transcript: {top_transcript} (no gene mapping available)")
 
-    return {'source_transcripts': source_transcripts, 'source_gene': source_gene}
+    return {'source_transcripts': source_transcripts, 'source_gene': source_gene,
+            'top_reference': top_transcript, 'perfect': bool(perfect_probes)}
+
+
+def genome_of(ref_id: str) -> str:
+    """Genome id of a catalogue contig: 'MGYG000000196_12' -> 'MGYG000000196'.
+    References without a numeric '_N' suffix (e.g. host transcripts) are
+    returned unchanged."""
+    head, sep, tail = ref_id.rpartition('_')
+    return head if sep and tail.isdigit() else ref_id
+
+
+# A genuine source carries the whole input gene, so every candidate probe
+# matches it exactly. A stand-in (a close relative used because the target is
+# not in the catalogue) usually misses some; a second genome matching about as
+# many probes means the sequence is shared and the choice is arbitrary.
+SOURCE_FULL_COVERAGE = 1.0
+SOURCE_RUNNER_UP_FRACTION = 0.9
+
+
+def exact_matches_by_genome(sam_file, genome_of=genome_of):
+    """{genome_id: set of probe ids with an exact (NM:i:0) alignment to it}.
+
+    `genome_of` maps a reference (contig) id to its genome id; pass
+    CatalogueIndex.genome_of for catalogues whose contigs are not named after
+    their genome file."""
+    nm_pattern = re.compile(r'NM:i:(\d+)')
+    perfect = defaultdict(set)
+    with open(sam_file, 'r', encoding='utf-8') as f:
+        for line in f:
+            if line.startswith('@'):
+                continue
+            parts = line.split('\t')
+            if len(parts) < 11 or parts[2] == '*':
+                continue
+            m = nm_pattern.search(line)
+            if m and int(m.group(1)) == 0:
+                perfect[genome_of(parts[2])].add(parts[0])
+    return perfect
+
+
+def check_target_absent(sam_file, n_candidates, catalogue_genomes, genome_of=genome_of):
+    """Warnings for a run told the target is not in the catalogue, when a
+    catalogue genome matches every candidate probe exactly (then it probably
+    is the target, and treating its hits as off-target rejects every probe)."""
+    perfect = exact_matches_by_genome(sam_file, genome_of)
+    full = sorted(g for g, p in perfect.items()
+                  if g in catalogue_genomes and n_candidates and len(p) >= n_candidates)
+    if not full:
+        return []
+    names = ', '.join(full[:3]) + (f" and {len(full) - 3} more" if len(full) > 3 else '')
+    return [f"{names} matches all {n_candidates:,} candidate probes exactly, so the target "
+            f"appears to be in the catalogue. With 'Not in the selected catalogues' its hits count as "
+            f"off-target; re-run with Target Genome set to it if it is your target."]
+
+
+def assess_inferred_source(sam_file, source_ref, n_candidates, catalogue_genomes=None,
+                           genome_of=genome_of):
+    """How well an inferred source genome explains the candidate probes.
+
+    Counts, per genome, the candidate probes with an exact (NM:i:0) match.
+    Returns the source genome's count and share of all candidates, the
+    best other genome (restricted to `catalogue_genomes` when given) and a
+    list of warnings for a possible stand-in or an ambiguous choice.
+    """
+    perfect = exact_matches_by_genome(sam_file, genome_of)
+
+    source_genome = genome_of(source_ref)
+    n_source = len(perfect.get(source_genome, ()))
+    others = [(len(p), g) for g, p in perfect.items()
+              if g != source_genome and (catalogue_genomes is None or g in catalogue_genomes)]
+    n_runner, runner = max(others) if others else (0, None)
+    coverage = n_source / n_candidates if n_candidates else 0.0
+
+    warnings = []
+    if n_candidates and coverage < SOURCE_FULL_COVERAGE:
+        warnings.append(
+            f"The inferred source {source_genome} matches only {n_source:,} of {n_candidates:,} "
+            f"candidate probes ({coverage:.0%}) exactly. The target may be missing from the "
+            f"catalogue and this genome a close relative; its hits are being ignored.")
+    if runner and n_source and n_runner >= SOURCE_RUNNER_UP_FRACTION * n_source:
+        warnings.append(
+            f"{runner} also matches {n_runner:,} candidate probes exactly "
+            f"(source: {n_source:,}). This sequence is shared between genomes, so the "
+            f"source assignment is ambiguous.")
+    return {
+        'source_genome': source_genome,
+        'source_exact_probes': n_source,
+        'candidate_probes': n_candidates,
+        'source_coverage': round(coverage, 4),
+        'runner_up_genome': runner,
+        'runner_up_exact_probes': n_runner,
+        'warnings': warnings,
+    }
 
 
 _HEADER_TOKEN_SPLIT = re.compile(r'[\s|,;:()\[\]]+')
@@ -220,7 +313,8 @@ def classify_probes_from_sam(sam_file: str, is_microbiome: bool = False,
                              source_transcripts: Optional[Set[str]] = None,
                              source_gene: Optional[str] = None,
                              is_probe_input: bool = False,
-                             genome_self_match: bool = False) -> Dict:
+                             genome_self_match: bool = False,
+                             all_offtarget: bool = False) -> Dict:
     """
     Classify probes as safe or risky based on SAM alignments.
 
@@ -233,7 +327,10 @@ def classify_probes_from_sam(sam_file: str, is_microbiome: bool = False,
         is_microbiome: Whether this is a microbiome species
         source_transcripts: Set of transcript IDs identified as the source
         source_gene: Gene name of the source (resolved from mappings)
+        all_offtarget: No source (target not in the catalogue): every
+            alignment is off-target, as for probe input.
     """
+    is_probe_input = is_probe_input or all_offtarget
     probe_data = {}
     sp_pattern = re.compile(r'SP:Z:(\S+)')
     nm_pattern = re.compile(r'NM:i:(\d+)')

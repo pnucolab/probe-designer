@@ -1,6 +1,7 @@
 <script>
   import { createEventDispatcher, onMount } from 'svelte';
   import Button from './Button.svelte';
+  import StrainPicker from './StrainPicker.svelte';
   const dispatch = createEventDispatcher();
 
   export let mode = 'microbe';
@@ -135,7 +136,6 @@ GCAGGAAGAATAGTCAGAACTGCAGTCCATGCAACT`;
     : 'e.g. 42-47 or 45 (optional - no filter by default)';
   let species = 'human';
   let selectedMicrobiomes = [];
-  let kmerLength = '';
   let alignMicrobiome = false;
   let alignHost = true;
   $: if (mode === 'host') {
@@ -151,9 +151,179 @@ GCAGGAAGAATAGTCAGAACTGCAGTCCATGCAACT`;
   let max_bulges = '';
   let tmRange = '';
   let gcRange = '';
+  let rnaDnaTm = false;
   let uploading = false;
   let error = ''; 
   $: hostLabel = currentHost ? `${currentHost.display_name} Transcriptome` : 'Organism Transcriptome';
+
+  // ---- K-mer screen: one k per screened reference -------------------------
+  // Same rule as core/kmer_occupancy.py: a random probe of length L passes the
+  // screen at k with probability (1 - occupancy_k)^(L - k + 1); the default k
+  // is the smallest k <= L reaching 90%. Mixed-length probe sets use the
+  // longest probe for the default, capped at the shortest (every probe needs
+  // at least one k-mer). The pipeline applies the same rule, so only values
+  // the user changes are sent.
+  const TARGET_PASS_RATE = 0.9;
+  const MIN_K = 14;
+  const MAX_K = 32;
+  // Same as core/kmer_occupancy.py FALLBACK_K_HOST / FALLBACK_K_MICROBE: the
+  // largest measured default of each kind, used when a reference's table is
+  // missing or out of date. A small k rejects almost everything by chance
+  // against large catalogues.
+  const FALLBACK_K_HOST = 18;
+  const FALLBACK_K_MICROBE = 21;
+
+  function passRate(occupancy, k, L) {
+    const occ = occupancy ? occupancy[String(k)] : undefined;
+    const n = L - k + 1;
+    if (occ === undefined || occ === null || n < 1) return null;
+    return Math.pow(1 - occ, n);
+  }
+
+  // status: 'ok' | 'missing' | 'stale' (from /api/organisms); isHost picks the fallback.
+  function defaultK(occupancy, Lmax, Lmin, isHost, status) {
+    const ks = Object.keys(occupancy || {}).map(Number).sort((a, b) => a - b);
+    const fb = isHost ? FALLBACK_K_HOST : FALLBACK_K_MICROBE;
+    const fallback = (why) => ({
+      k: Math.min(fb, Lmin),
+      warn: true,
+      note: `⚠️ ${why}; fallback k=${fb}${fb > Lmin ? `, capped at ${Lmin} bp` : ''}`,
+    });
+    if (status === 'stale') return fallback('occupancy table out of date for this reference');
+    if (ks.length === 0) return fallback('no occupancy table for this reference');
+    let best = null;
+    for (const k of ks) {
+      if (k < MIN_K || k > Math.min(Lmax, MAX_K)) continue;
+      const r = passRate(occupancy, k, Lmax);
+      if (r === null) continue;
+      if (r >= TARGET_PASS_RATE) { best = { k, met: true }; break; }
+      if (!best || r > best.rate) best = { k, rate: r, met: false };
+    }
+    if (!best) return fallback('no tabulated k fits this probe length');
+    if (best.k > Lmin) return { k: Lmin, note: `capped at shortest probe (${Lmin} bp)` };
+    return { k: best.k, note: best.met ? `default for L=${Lmax}` : `best available for L=${Lmax} (below 90%)` };
+  }
+
+  function sequenceLengths(text) {
+    const lengths = [];
+    let cur = null;
+    for (const raw of text.split('\n')) {
+      const line = raw.trim();
+      if (line.startsWith('>')) {
+        if (cur !== null && cur > 0) lengths.push(cur);
+        cur = 0;
+      } else if (cur !== null) {
+        cur += line.replace(/\s/g, '').length;
+      }
+    }
+    if (cur !== null && cur > 0) lengths.push(cur);
+    return lengths;
+  }
+
+  $: probeLengths = inputType === 'gene'
+    ? [Number(probe_length) || 36]
+    : sequenceLengths(pastedText.trim() ? pastedText : defaultProbeSequence);
+  $: Lmax = probeLengths.length ? Math.max(...probeLengths) : 36;
+  $: Lmin = probeLengths.length ? Math.min(...probeLengths) : 36;
+
+  $: screenedRefs = (() => {
+    const refs = [];
+    if (!currentHost) return refs;
+    if (currentHost.has_genome && (mode === 'host' || alignHost)) {
+      refs.push({ id: currentHost.id, name: hostLabel, occupancy: currentHost.kmer_occupancy || {},
+                  isHost: true, status: currentHost.kmer_occupancy_status });
+    }
+    if (mode !== 'host' && alignMicrobiome) {
+      for (const m of hostMicrobiomes) {
+        if (selectedMicrobiomes.includes(m.id)) {
+          refs.push({ id: m.id, name: m.display_name, occupancy: m.kmer_occupancy || {},
+                      isHost: false, status: m.kmer_occupancy_status });
+        }
+      }
+    }
+    return refs;
+  })();
+
+  // Values the user typed, per reference id ('' or missing = use default).
+  let kmerOverrides = {};
+  $: kmerRows = screenedRefs.map(r => {
+    const def = defaultK(r.occupancy, Lmax, Lmin, r.isHost, r.status);
+    const typed = kmerOverrides[r.id];
+    const overridden = typed !== undefined && typed !== '' && typed !== null;
+    const k = overridden ? Number(typed) : def.k;
+    const rMax = Number.isInteger(k) ? passRate(r.occupancy, k, Lmax) : null;
+    const rMin = Number.isInteger(k) ? passRate(r.occupancy, k, Lmin) : null;
+    let rateText;
+    if (Object.keys(r.occupancy || {}).length === 0) {
+      rateText = r.status === 'stale'
+        ? 'pass rate unknown (occupancy table out of date)'
+        : 'pass rate unknown (no occupancy table)';
+    }
+    else if (rMax === null) rateText = 'pass rate unknown (k not in occupancy table)';
+    else if (Lmin === Lmax) rateText = `pass rate ${(rMax * 100).toFixed(1)}% at L=${Lmax}`;
+    else rateText = `pass rate ${(rMax * 100).toFixed(1)}% (L=${Lmax}) to ${(rMin * 100).toFixed(1)}% (L=${Lmin})`;
+    const low = (rMax !== null && rMax < TARGET_PASS_RATE) || (!overridden && def.warn === true);
+    return { ...r, def, k, overridden, rateText, low, rate: rMax };
+  });
+
+  // One-line summary shown while the K-mer Screen section is collapsed.
+  $: kmerAnyLow = kmerRows.some(r => r.low);
+  $: kmerSummary = kmerRows.map(r => {
+    const tags = [r.overridden ? 'custom' : (r.def.warn ? 'fallback' : 'default')];
+    if (r.low) tags.push(r.rate === null ? 'pass rate unknown' : `pass rate ${(r.rate * 100).toFixed(1)}%`);
+    return `${r.name}: k = ${r.k} (${tags.join('; ')})`;
+  }).join(' · ');
+
+  function setKmerOverride(id, value) {
+    kmerOverrides = { ...kmerOverrides, [id]: value };
+  }
+  function resetKmer(id) {
+    const { [id]: _drop, ...rest } = kmerOverrides;
+    kmerOverrides = rest;
+  }
+  // ---- Target genome (microbial gene input screened against a catalogue) --
+  // 'infer': the genome with the most exact probe matches counts as self (default).
+  // 'genome': the user names it. 'none': the target is not in the catalogue,
+  // so every hit counts as off-target.
+  let targetMode = 'infer';
+  let targetGenomeText = '';
+  let catalogueGenomes = [];
+  let genomesFor = '';
+  $: showTargetGenome = mode === 'microbe' && inputType === 'gene'
+    && alignMicrobiome && selectedMicrobiomes.length > 0;
+  // Optional: the strains present in the sample. Off (default) = the whole
+  // catalogue is the off-target background, as always. On = the job still
+  // screens the whole catalogue, then keeps the probes safe in this sample.
+  let useSampleStrains = false;
+  let sampleStrains = [];
+  let strainsPending = 0;
+  let strainsChecking = false;
+  $: showSampleStrains = mode !== 'host' && alignMicrobiome && selectedMicrobiomes.length > 0;
+  $: genomeKey = (showTargetGenome || (showSampleStrains && useSampleStrains))
+    ? selectedMicrobiomes.join(',') : '';
+  $: if (genomeKey && genomeKey !== genomesFor) loadCatalogueGenomes(genomeKey);
+  async function loadCatalogueGenomes(key) {
+    genomesFor = key;
+    const ids = key.split(',');
+    const lists = await Promise.all(ids.map(id =>
+      fetch(`/api/catalogues/${encodeURIComponent(id)}/genomes`)
+        .then(r => (r.ok ? r.json() : { genomes: [] }))
+        .catch(() => ({ genomes: [] }))));
+    if (genomesFor !== key) return;
+    // One list across the selected catalogues, each genome tagged with its
+    // catalogue. An id in two catalogues is kept once (the first, as the
+    // pipeline does).
+    const seen = new Set();
+    catalogueGenomes = lists.flatMap((l, i) => (l.genomes || []).map(g => ({
+      ...g, catalogue: l.name || ids[i],
+    }))).filter(g => !seen.has(g.id) && seen.add(g.id));
+  }
+  $: multiCatalogue = selectedMicrobiomes.length > 1;
+  $: catalogueGenomeIds = new Set(catalogueGenomes.map(g => g.id));
+  // The text box holds "<genome id> <species>"; the id is the first word.
+  $: targetGenomeId = (targetGenomeText.trim().split(/\s+/)[0] || '');
+  $: targetGenomeMatch = catalogueGenomes.find(g => g.id === targetGenomeId);
+
   let effectiveSpecies;
   $: {
     if (selectedMicrobiomes.length && alignMicrobiome) {
@@ -189,10 +359,14 @@ GCAGGAAGAATAGTCAGAACTGCAGTCCATGCAACT`;
         return;
       }
     }
-    if (kmerLength !== '' && kmerLength != null) {
-      const kl = Number(kmerLength);
-      if (!Number.isInteger(kl) || kl < 0) {
-        error = 'K-mer length must be a whole number of 0 or greater (no negative or fractional values).';
+    for (const row of kmerRows) {
+      if (!row.overridden) continue;
+      if (!Number.isInteger(row.k) || row.k < MIN_K) {
+        error = `K-mer length for ${row.name} must be a whole number of ${MIN_K} or greater.`;
+        return;
+      }
+      if (row.k > Lmin) {
+        error = `K-mer length for ${row.name} (${row.k}) exceeds the ${inputType === 'gene' ? 'probe length' : 'shortest probe'} (${Lmin} bp).`;
         return;
       }
     }
@@ -251,6 +425,30 @@ GCAGGAAGAATAGTCAGAACTGCAGTCCATGCAACT`;
         error = 'Please select a microbiome type, or uncheck Additional Microbiome and select a host transcriptome';
       }
       return;
+    }
+    if (showTargetGenome && targetMode === 'genome') {
+      if (!targetGenomeId) {
+        error = 'Choose the target genome from the list, or select another Target Genome option.';
+        return;
+      }
+      if (catalogueGenomes.length > 0 && !catalogueGenomeIds.has(targetGenomeId)) {
+        error = `Target genome "${targetGenomeId}" is not in the selected catalogue${multiCatalogue ? 's' : ''}. Pick one from the list.`;
+        return;
+      }
+    }
+    if (showSampleStrains && useSampleStrains) {
+      if (sampleStrains.length === 0) {
+        error = 'List at least one strain in your sample, or untick "List the strains in my sample".';
+        return;
+      }
+      if (strainsChecking) {
+        error = 'The listed strains are still being matched to the catalogue. Try again in a moment.';
+        return;
+      }
+      if (strainsPending > 0) {
+        error = `Confirm or remove the ${strainsPending} strain name${strainsPending === 1 ? '' : 's'} that did not match a genome.`;
+        return;
+      }
     }
 
     if (inputType === 'gene') {
@@ -370,13 +568,25 @@ GCAGGAAGAATAGTCAGAACTGCAGTCCATGCAACT`;
     if (inputType === 'gene') {
       form.append('probe_length', String(probe_length || 36));
     }
-    form.append('kmer_length', String(kmerLength || 16));
+    // Only k values the user changed; the pipeline computes the same default
+    // for every other reference and reports which applied.
+    const kmerLengths = kmerRows
+      .filter(r => r.overridden && r.k !== r.def.k)
+      .map(r => `${r.id}=${r.k}`)
+      .join(',');
+    form.append('kmer_lengths', kmerLengths);
     form.append('max_mismatches', String(max_mismatches === '' || max_mismatches == null ? 2 : max_mismatches));
     form.append('max_bulges', String(max_bulges === '' || max_bulges == null ? 0 : max_bulges));
     // Send blank when the user left the field empty; the backend then picks a
     // default that suits the input mode instead of forcing the design range.
     form.append('tm_range', tmRange);
     form.append('gc_range', gcRange);
+    form.append('rna_dna_tm', rnaDnaTm ? 'true' : 'false');
+    form.append('target_genome', !showTargetGenome ? ''
+      : targetMode === 'genome' ? targetGenomeId
+      : targetMode === 'none' ? 'none' : '');
+    form.append('sample_strains', showSampleStrains && useSampleStrains && sampleStrains.length
+      ? JSON.stringify(sampleStrains) : '');
 
     console.log('Form data being sent:');
     for (let [key, value] of form.entries()) {
@@ -498,22 +708,93 @@ GCAGGAAGAATAGTCAGAACTGCAGTCCATGCAACT`;
               {/if}
             </div>
           </div>
+          {#if showTargetGenome}
+          <div style="margin-top: 12px;">
+            <div class="label-text">Target Genome <span style="font-weight: 400; color: #6b7280;">(source of the input gene)</span></div>
+            <div style="border: 1px solid #d1d5db; border-radius: 6px; padding: 12px; margin-top: 4px; display: flex; flex-direction: column; gap: 6px;">
+              <label class="radio-label">
+                <input type="radio" bind:group={targetMode} value="infer"> Infer from exact probe matches (default)
+              </label>
+              <label class="radio-label">
+                <input type="radio" bind:group={targetMode} value="genome"> Choose from the {multiCatalogue ? 'selected catalogues' : 'catalogue'}
+              </label>
+              {#if targetMode === 'genome'}
+                <div style="margin-left: 24px;">
+                  <input
+                    type="text"
+                    list="target-genome-list"
+                    bind:value={targetGenomeText}
+                    placeholder={catalogueGenomes.length ? 'Search by species or genome ID' : 'Loading genome list…'}
+                    class="number-input"
+                    style="width: 100%;"
+                  />
+                  <datalist id="target-genome-list">
+                    {#each catalogueGenomes as g (g.id)}
+                      <option value={multiCatalogue ? `${g.id} ${g.species || 'species not named'} · ${g.catalogue}` : `${g.id} ${g.species}`}></option>
+                    {/each}
+                  </datalist>
+                  {#if targetGenomeMatch}
+                    <div style="margin-top: 4px; font-size: 12px; color: #6b7280;">{targetGenomeMatch.id}: {targetGenomeMatch.species || 'species not named'} · {targetGenomeMatch.catalogue}</div>
+                  {/if}
+                </div>
+              {/if}
+              <label class="radio-label">
+                <input type="radio" bind:group={targetMode} value="none"> {multiCatalogue ? 'Not in the selected catalogues' : 'Not in this catalogue'}
+              </label>
+              <div style="font-size: 12px; line-height: 1.5; color: #6b7280;">
+                {#if targetMode === 'infer'}
+                  The genome with the most exact probe matches is treated as the source, and its hits are not counted as off-target.
+                  If your organism is not in the {multiCatalogue ? 'selected catalogues' : 'catalogue'}, a close relative can be picked instead; the results page shows which genome was used.
+                {:else if targetMode === 'genome'}
+                  All contigs of this genome count as the source; hits to every other genome{multiCatalogue ? ', in any selected catalogue,' : ''} count as off-target.
+                {:else}
+                  No genome counts as the source; every hit in the {multiCatalogue ? 'selected catalogues' : 'catalogue'} counts as off-target.
+                {/if}
+              </div>
+            </div>
+          </div>
+          {/if}
+          {#if showSampleStrains}
+          <div style="margin-top: 12px;">
+            <div class="label-text">Strains in My Sample <span style="font-weight: 400; color: #6b7280;">(optional)</span></div>
+            <div style="border: 1px solid #d1d5db; border-radius: 6px; padding: 12px; margin-top: 4px; display: flex; flex-direction: column; gap: 6px;">
+              <label class="radio-label">
+                <input type="checkbox" bind:checked={useSampleStrains}> List the strains in my sample (defined community)
+              </label>
+              <div style="font-size: 12px; line-height: 1.5; color: #6b7280;">
+                {#if !useSampleStrains}
+                  Default: probes must be specific against every genome in the {multiCatalogue ? 'selected catalogues' : 'catalogue'}.
+                {:else}
+                  The job still screens the whole {multiCatalogue ? 'set of catalogues' : 'catalogue'}. Probes rejected only because of genomes
+                  <em>not</em> in your list are re-checked and can be rescued; host hits always count. Every probe is then checked
+                  against your listed genomes at a smaller, stricter k. Valid only if the list is complete.
+                {/if}
+              </div>
+              {#if useSampleStrains}
+                <StrainPicker
+                  microbiomes={selectedMicrobiomes}
+                  genomes={catalogueGenomes}
+                  {multiCatalogue}
+                  bind:entries={sampleStrains}
+                  bind:pendingCount={strainsPending}
+                  bind:checking={strainsChecking}
+                />
+              {/if}
+            </div>
+          </div>
+          {/if}
           {/if}
         </div>
         
         <div style="grid-column: 1 / -1;">
           <div class="label-text" style="color:#111827;">Probe Design</div>
-          <div style="padding: 16px; border: 1px solid #e5e7eb; border-radius: 8px; background: white; display: grid; grid-template-columns: repeat({inputType === 'gene' ? 4 : 3}, 1fr); gap: 16px; margin-top: 4px;">
+          <div style="padding: 16px; border: 1px solid #e5e7eb; border-radius: 8px; background: white; display: grid; grid-template-columns: repeat({inputType === 'gene' ? 3 : 2}, 1fr); gap: 16px; margin-top: 4px;">
             {#if inputType === 'gene'}
               <div>
                 <label for="probe_length" class="radio-label" style="display:block; margin-bottom:4px;">Probe Length (bp)</label>
                 <input id="probe_length" type="number" bind:value={probe_length} placeholder="Range: 20-50 bp (default: 36)" min="20" max="50" class="number-input" />
               </div>
             {/if}
-            <div>
-              <label for="kmer_length" class="radio-label" style="display:block; margin-bottom:4px;">K-mer Length (bp)</label>
-              <input id="kmer_length" type="number" min="0" step="1" bind:value={kmerLength} placeholder="Default: 16" class="number-input" />
-            </div>
             <div>
               <label for="max_mismatches" class="radio-label" style="display:block; margin-bottom:4px;">Max Mismatches</label>
               <input id="max_mismatches" type="number" min="0" step="1" bind:value={max_mismatches} placeholder="Default: 2" class="number-input" />
@@ -534,9 +815,54 @@ GCAGGAAGAATAGTCAGAACTGCAGTCCATGCAACT`;
             <div>
               <label for="tm_range" class="radio-label" style="display:block; margin-bottom:4px;">Tm Range (°C)</label>
               <input id="tm_range" type="text" bind:value={tmRange} placeholder={tmPlaceholder} class="number-input" />
+              <label class="radio-label" style="display:block; margin-top:6px;">
+                <input type="checkbox" bind:checked={rnaDnaTm}> RNA–DNA hybrid Tm (default: DNA–DNA)
+              </label>
             </div>
           </div>
         </div>
+        {#if kmerRows.length > 0}
+        <details style="grid-column: 1 / -1;">
+          <summary style="cursor: pointer; font-size: 14px; color: #111827;">
+            <span class="label-text" style="color:#111827; display: inline; margin: 0;">K-mer Screen (advanced)</span>
+            <span style="font-size: 12px; margin-left: 8px; color: {kmerAnyLow ? '#b45309' : '#6b7280'};">
+              {kmerAnyLow ? '⚠️ ' : ''}{kmerSummary}
+            </span>
+          </summary>
+          <div style="padding: 16px; border: 1px solid #e5e7eb; border-radius: 8px; background: white; margin-top: 4px; display: flex; flex-direction: column; gap: 16px;">
+            <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 16px;">
+            {#each kmerRows as row (row.id)}
+              <div>
+                <label for={`kmer_${row.id}`} class="radio-label" style="display:block; margin-bottom:4px;">{row.name}</label>
+                <input
+                  id={`kmer_${row.id}`}
+                  type="number" min={MIN_K} max={Lmin} step="1"
+                  class="number-input"
+                  value={row.k}
+                  on:change={(e) => {
+                    const v = e.currentTarget.value;
+                    if (v === '') { resetKmer(row.id); e.currentTarget.value = String(row.def.k); }
+                    else if (Number(v) === row.def.k) resetKmer(row.id);  // typing the default = reset
+                    else setKmerOverride(row.id, v);
+                  }}
+                />
+                <div style="margin-top: 4px; font-size: 12px; line-height: 1.5; color: {row.low ? '#b45309' : '#6b7280'};">
+                  <div>{row.overridden ? 'custom' : row.def.note}</div>
+                  <div>{row.rateText}</div>
+                  {#if row.overridden}
+                    <button type="button" on:click={() => resetKmer(row.id)} style="border: none; background: none; padding: 0; color: #3b82f6; cursor: pointer; font-size: 12px;">reset to default (k={row.def.k})</button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+            </div>
+            <div style="font-size: 12px; color: #6b7280;">
+              Each box is pre-filled with the smallest k at which a random
+              {Lmin === Lmax ? `${Lmax}-nt` : `${Lmin}–${Lmax}-nt`} probe passes the screen at least 90% of the time.
+            </div>
+          </div>
+        </details>
+        {/if}
       </div>
     </div>
 

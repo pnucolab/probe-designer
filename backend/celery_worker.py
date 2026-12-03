@@ -58,7 +58,7 @@ def _write_job_meta(output_dir, submitted_at, completed_at, execution_time, stat
 
 
 @celery_app.task(bind=True, name="run_pipeline_task")
-def run_pipeline_task(self, species, probe_length, max_mismatches, job_id, input_type, input_file, storage_dir, kmer_length=16, max_bulges=0, microbiomes="", align_microbiome=False, align_host=False, tm_range="", gc_range="", host_internal_mode=False, microbe_mode=False, submitted_at=""):
+def run_pipeline_task(self, species, probe_length, max_mismatches, job_id, input_type, input_file, storage_dir, kmer_length=None, max_bulges=0, microbiomes="", align_microbiome=False, align_host=False, tm_range="", gc_range="", host_internal_mode=False, microbe_mode=False, submitted_at="", rna_dna_tm=False, kmer_lengths="", target_genome="", sample_strains=None):
     """
     Run the probe design pipeline.
     
@@ -105,11 +105,17 @@ def run_pipeline_task(self, species, probe_length, max_mismatches, job_id, input
             sys.executable,
             str(pipeline_script),
             "--species", species,
-            "--kmer-length", str(kmer_length),
             "--max-mismatches", str(max_mismatches),
             "--max-bulges", str(max_bulges),
             "--task-id", job_id,
         ]
+        # k-mer length: per-reference overrides and/or one k for all. With
+        # neither, probe_designer picks each reference's default k from its
+        # kmer_occupancy.json for the probe length.
+        if kmer_length is not None:
+            cmd.extend(["--kmer-length", str(kmer_length)])
+        if kmer_lengths:
+            cmd.extend(["--kmer-lengths", kmer_lengths])
         # Only forward a range the user actually set. Omitting the flag lets
         # probe_designer pick the default for the input mode (wide for probe
         # input, so provided probes are never dropped).
@@ -117,6 +123,8 @@ def run_pipeline_task(self, species, probe_length, max_mismatches, job_id, input
             cmd.extend(["--tm-range", tm_range])
         if gc_range:
             cmd.extend(["--gc-range", gc_range])
+        if rna_dna_tm:
+            cmd.append("--rna-dna-tm")
         if microbiomes:
             cmd.extend(["--microbiomes", microbiomes])
         if align_microbiome:
@@ -127,6 +135,19 @@ def run_pipeline_task(self, species, probe_length, max_mismatches, job_id, input
             cmd.append("--host-internal-mode")
         if microbe_mode:
             cmd.append("--microbe-mode")
+        # Microbiome gene input: the catalogue genome the gene comes from, or
+        # 'none' (target not in the catalogue). Empty = infer from exact matches.
+        if target_genome:
+            cmd.extend(["--target-genome", target_genome])
+        # Optional: strains present in the sample. The job still screens the
+        # whole catalogue; its safe set then becomes the probes safe in the
+        # sample, and the whole-catalogue set is kept as its own files.
+        if sample_strains:
+            import json
+            strains_file = output_dir / "sample_strains.json"
+            with open(strains_file, "w", encoding="utf-8") as f:
+                json.dump(list(sample_strains), f)
+            cmd.extend(["--sample-strains", str(strains_file)])
 
         stdin_data = None
         if input_type == "gene_sequence":
@@ -198,7 +219,11 @@ def run_pipeline_task(self, species, probe_length, max_mismatches, job_id, input
             'output_dir': str(output_dir)
         }
         
-    except (subprocess.SubprocessError, FileNotFoundError, PermissionError, OSError) as e:
+    except Exception:
+        # Any failure (non-zero pipeline exit, missing input, OS error, ...):
+        # record it on disk so the job still shows as failed, with its times,
+        # after the ephemeral Redis result is gone, then re-raise so Celery
+        # marks the task FAILURE (returning a dict would mark it SUCCESS).
         logger.exception("Pipeline task %s failed", job_id)
 
         end_time = datetime.utcnow()
@@ -206,14 +231,7 @@ def run_pipeline_task(self, species, probe_length, max_mismatches, job_id, input
         completed_at = end_time.isoformat() + 'Z'
         _write_job_meta(ROOT / "output" / "alignments" / job_id,
                         submitted_at, completed_at, execution_time, 'failed')
-
-        return {
-            'status': 'failed',
-            'job_id': job_id,
-            'error': str(e),
-            'execution_time': execution_time,
-            'completed_at': completed_at
-        }
+        raise
 
 
 if __name__ == "__main__":

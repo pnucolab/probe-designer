@@ -172,6 +172,34 @@ class JBrowseFileGenerator:
                         if probe_id_match:
                             safe_probe_ids.add(probe_id_match.group(0))
         
+        # Strains listed on the form (sample_check.json): the listed strains
+        # and the host are the whole off-target background, so a probe's risk
+        # comes only from hits to them; hits to unlisted genomes do not count.
+        listed_hits = None   # {probe id: min mismatches to a listed strain or the host}
+        sample_file = self.output_dir / "sample_check.json"
+        if sample_file.exists() and aligned_sam_file.exists():
+            import json as _json
+            try:
+                with open(sample_file, 'r', encoding='utf-8') as _f:
+                    _check = _json.load(_f) or {}
+            except (OSError, ValueError):
+                _check = {}
+            if _check.get('status') == 'done' and 'alignment_refs' in _check:
+                counted = {pid: set(k.get('listed', [])) | set(k.get('host', []))
+                           for pid, k in _check['alignment_refs'].items()}
+                listed_hits = {}
+                nm_re = re.compile(r'NM:i:(\d+)')
+                with open(aligned_sam_file, 'r', encoding='utf-8') as _sam:
+                    for line in _sam:
+                        if line.startswith('@'):
+                            continue
+                        cols = line.split('\t', 3)
+                        if len(cols) < 3 or cols[2] not in counted.get(cols[0], ()):
+                            continue
+                        m = nm_re.search(line)
+                        nm = int(m.group(1)) if m else 0
+                        listed_hits[cols[0]] = min(nm, listed_hits.get(cols[0], nm))
+
         # Parse probe regions from FASTA
         probe_regions = []
     
@@ -210,6 +238,15 @@ class JBrowseFileGenerator:
                                 status = 'medium_risk'
                             mismatches = None
                         
+                        if listed_hits is not None:
+                            if probe_id_display in safe_probe_ids:
+                                status, mismatches = 'safe', None
+                            elif full_probe_id in listed_hits:
+                                mismatches = listed_hits[full_probe_id]
+                                status = 'high_risk' if mismatches <= 1 else 'medium_risk'
+                            else:
+                                status, mismatches = 'medium_risk', None  # k-mer
+
                         probe_regions.append({
                             "probe_id": probe_id_display,
                             "start": start,

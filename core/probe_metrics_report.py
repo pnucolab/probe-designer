@@ -14,7 +14,8 @@ def _reverse_complement(sequence: str) -> str:
     return ''.join(complement.get(base, 'N') for base in reversed(sequence.upper()))
 
 
-def write_probe_metrics_report(fasta_file: str, output_csv: str) -> int:
+def write_probe_metrics_report(fasta_file: str, output_csv: str,
+                               rna_dna_hybrid: bool = False) -> int:
     """
     Measure all probes in a FASTA file and save results to a formatted table.
 
@@ -33,7 +34,8 @@ def write_probe_metrics_report(fasta_file: str, output_csv: str) -> int:
         dnac1_nM=25.0,
         dnac2_nM=25.0,
         max_homopolymer=5,
-        enable_hard_filters=True
+        enable_hard_filters=True,
+        rna_dna_hybrid=rna_dna_hybrid
     )
 
     sequences = []
